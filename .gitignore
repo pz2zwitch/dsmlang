@@ -1,0 +1,7 @@
+# Internal assessments stay local.
+/assessment/
+# Build outputs: the wheel and SBOM go to PyPI and GitHub releases.
+/build/
+__pycache__/
+*.pyc
+.DS_Store

@@ -1,0 +1,162 @@
+From 6afb085a2fe597954a3216310e7c97db22081e0f Mon Sep 17 00:00:00 2001
+From: Mick <mickjagger19@icloud.com>
+Date: Sun, 6 Dec 2026 22:35:38 -0500
+Subject: [PATCH 14/17] [Fix] VLM: Retry GPU image preprocessing on CPU after
+ OOM for every processor (#55647)
+
+Co-authored-by: sieuchuoi <69413051+sieuchuoicb@users.noreply.github.com>
+Co-authored-by: Mick Qian <mickqian@users.noreply.github.com>
+Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 0f657524ff33958b853b36d74ddaebf6e22299d3)
+---
+ .../multimodal/processors/base_processor.py   | 35 +++++++------------
+ .../multimodal/processors/minimax_m3_vl.py    |  1 -
+ .../srt/multimodal/processors/qwen_vl.py      |  3 --
+ .../srt/multimodal/serving_preprocessing.py   | 31 +++++++++++++++-
+ 4 files changed, 42 insertions(+), 28 deletions(-)
+
+diff --git a/python/sglang/srt/multimodal/processors/base_processor.py b/python/sglang/srt/multimodal/processors/base_processor.py
+index 0a331a8e53..c8906679e3 100644
+--- a/python/sglang/srt/multimodal/processors/base_processor.py
++++ b/python/sglang/srt/multimodal/processors/base_processor.py
+@@ -43,10 +43,10 @@ from sglang.srt.multimodal.processors.processor_config import MultimodalProcesso
+ from sglang.srt.multimodal.serving_preprocessing import (
+     apply_npu_image_preprocess_patches,
+     fast_image_processor_device,
+-    is_cuda_out_of_memory,
+     preprocessing_competes_with_the_scheduler,
+     resolve_auto_mm_processor_worker_num,
+     resolve_hf_image_token_counts,
++    retry_on_cpu_after_gpu_oom,
+ )
+ from sglang.srt.multimodal.transport.feature_transport import (
+     MultimodalFeatureTransport,
+@@ -228,8 +228,8 @@ def _init_cpu_worker(media_url_policy: tuple) -> None:
+ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
+     models = []
+     # Redo preprocessing on CPU when the GPU runs out of memory (the tokenizer
+-    # process shares its GPU with the scheduler).
+-    retry_on_cpu_after_gpu_oom = False
++    # process shares its GPU with the scheduler); the other outcome is a 500.
++    retry_on_cpu_after_gpu_oom = True
+     prefer_tokenized_input = False
+     # Set by processors that already build input_ids from the request's own
+     # tokens, so the retokenize-avoidance rebuild below has nothing to add.
+@@ -727,27 +727,16 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
+             if bos and input_text.startswith(bos):
+                 kwargs.setdefault("add_special_tokens", False)
+ 
+-        try:
+-            return self._call_processor(processor, input_text, processor_device, kwargs)
+-        except RuntimeError as e:
+-            failed_device = kwargs.get("device")
+-            if (
+-                not self.retry_on_cpu_after_gpu_oom
+-                or failed_device in (None, "cpu")
+-                or not is_cuda_out_of_memory(e)
+-            ):
+-                raise
+-        # Retried outside the except block: its traceback keeps the failed
+-        # attempt's GPU tensors alive, which empty_cache could not release.
+-        logger.warning(
+-            "Multimodal preprocessing of %d image(s) ran out of GPU memory on %s; "
+-            "retrying on CPU",
+-            len(images) if images else 0,
+-            failed_device,
++        return retry_on_cpu_after_gpu_oom(
++            lambda: self._call_processor(
++                processor, input_text, processor_device, kwargs
++            ),
++            lambda: self._call_processor(
++                processor, input_text, "cpu", {**kwargs, "device": "cpu"}
++            ),
++            device=kwargs.get("device") if self.retry_on_cpu_after_gpu_oom else None,
++            what=f"Multimodal preprocessing of {len(images) if images else 0} image(s)",
+         )
+-        torch.cuda.empty_cache()
+-        kwargs["device"] = "cpu"
+-        return self._call_processor(processor, input_text, "cpu", kwargs)
+ 
+     def _call_processor(self, processor, input_text, processor_device, kwargs) -> dict:
+         with self._temporary_fast_processor_cuda_pool(processor_device):
+diff --git a/python/sglang/srt/multimodal/processors/minimax_m3_vl.py b/python/sglang/srt/multimodal/processors/minimax_m3_vl.py
+index 326c6338f8..feb340abaf 100644
+--- a/python/sglang/srt/multimodal/processors/minimax_m3_vl.py
++++ b/python/sglang/srt/multimodal/processors/minimax_m3_vl.py
+@@ -478,7 +478,6 @@ class MiniMaxM3VLProcessor(BaseMultimodalProcessor):
+     # The tokenizer process shares GPU 0 with the scheduler; long videos
+     # preprocessed there run it out of memory.
+     video_preprocessing_device = "cpu"
+-    retry_on_cpu_after_gpu_oom = True
+ 
+     # M3's tokenizer has no pad_token.
+     tokenizer_padding = False
+diff --git a/python/sglang/srt/multimodal/processors/qwen_vl.py b/python/sglang/srt/multimodal/processors/qwen_vl.py
+index 81ace69bb6..28b6d20a5d 100644
+--- a/python/sglang/srt/multimodal/processors/qwen_vl.py
++++ b/python/sglang/srt/multimodal/processors/qwen_vl.py
+@@ -212,9 +212,6 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
+     supports_transformers_backend = True
+     generates_input_ids_from_raw_prompt = True
+     artifact_modality = Modality.IMAGE
+-    # Requests that bypass the chunked artifact path still fall back to CPU
+-    # instead of failing with a 500 when GPU preprocessing runs out of memory.
+-    retry_on_cpu_after_gpu_oom = True
+     models = [
+         Qwen2VLForConditionalGeneration,
+         Qwen2_5_VLForConditionalGeneration,
+diff --git a/python/sglang/srt/multimodal/serving_preprocessing.py b/python/sglang/srt/multimodal/serving_preprocessing.py
+index 8cab82fd81..3bb2c8e922 100644
+--- a/python/sglang/srt/multimodal/serving_preprocessing.py
++++ b/python/sglang/srt/multimodal/serving_preprocessing.py
+@@ -1,6 +1,7 @@
+ """Where serving runs media preprocessing, and how many tokens an image takes."""
+ 
+-from typing import List, Optional
++import logging
++from typing import Callable, List, Optional, TypeVar
+ 
+ import torch
+ from transformers import BaseImageProcessor
+@@ -8,6 +9,9 @@ from transformers import BaseImageProcessor
+ from sglang.srt import platforms
+ from sglang.srt.utils import is_cpu, is_npu, is_xpu
+ 
++logger = logging.getLogger(__name__)
++T = TypeVar("T")
++
+ _is_cpu = is_cpu()
+ _is_npu = is_npu()
+ _is_xpu = is_xpu()
+@@ -24,6 +28,31 @@ def is_cuda_out_of_memory(exc: BaseException) -> bool:
+     return isinstance(exc, RuntimeError) and "out of memory" in str(exc).lower()
+ 
+ 
++def retry_on_cpu_after_gpu_oom(
++    run: Callable[[], T],
++    run_on_cpu: Callable[[], T],
++    *,
++    device: Optional[str],
++    what: str,
++) -> T:
++    """Return `run()`, or `run_on_cpu()` if `run` runs out of memory on `device`.
++
++    None or a CPU `device` just runs `run`.
++    """
++    if device is None or torch.device(device).type == "cpu":
++        return run()
++    try:
++        return run()
++    except RuntimeError as error:
++        if not is_cuda_out_of_memory(error):
++            raise
++    # Retried outside the except block: its traceback keeps the failed
++    # attempt's GPU tensors alive, which empty_cache could not release.
++    logger.warning("%s ran out of GPU memory on %s; retrying on CPU", what, device)
++    platforms.current_platform.empty_cache()
++    return run_on_cpu()
++
++
+ def preprocessing_competes_with_the_scheduler(
+     processor,
+     *,

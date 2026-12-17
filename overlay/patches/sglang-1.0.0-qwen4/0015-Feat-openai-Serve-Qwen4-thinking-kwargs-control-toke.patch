@@ -1,0 +1,1572 @@
+From eed8bf10a4f7ab22924b42af12975762c537c75c Mon Sep 17 00:00:00 2001
+From: Qiaolin Yu <liin1211@outlook.com>
+Date: Sat, 12 Dec 2026 07:27:39 -0800
+Subject: [PATCH 15/17] [Feat] openai: Serve Qwen4 thinking kwargs,
+ control-token text and tool-call errors (#55683)
+
+Co-authored-by: Aaron Li <aaron.linear@gmail.com>
+Co-authored-by: BBuf <1182563586@qq.com>
+Co-authored-by: Jimmy Shong <69131491+Jiminator@users.noreply.github.com>
+Co-authored-by: Xinyuan Tong <xinyuantong.cs@gmail.com>
+Co-authored-by: yz-wqf <qingfu.wei@radixark.ai>
+Co-authored-by: decajoin <yangyiqi8787@gmail.com>
+Co-authored-by: Xinyuan Tong <115166877+JustinTong0323@users.noreply.github.com>
+(cherry picked from commit da75d152e4840d049c359ad873efc4c2c413b76b)
+
+# Conflicts:
+#	python/sglang/srt/entrypoints/openai/protocol.py
+#	python/sglang/srt/entrypoints/openai/serving_chat.py
+#	python/sglang/srt/entrypoints/openai/serving_responses.py
+#	python/sglang/srt/function_call/function_call_parser.py
+#	test/registered/unit/entrypoints/openai/test_serving_chat.py
+#	test/registered/unit/multimodal/test_qwen_tokenized_media.py
+---
+ .../sglang/srt/entrypoints/openai/protocol.py |  50 +-
+ .../srt/entrypoints/openai/serving_chat.py    | 623 +++++++++++++++---
+ .../entrypoints/openai/serving_responses.py   | 172 ++++-
+ .../srt/function_call/base_format_detector.py |   9 +
+ .../srt/function_call/function_call_parser.py |  47 +-
+ .../srt/multimodal/processors/qwen_vl.py      |  11 +
+ .../openai/test_serving_responses.py          |  36 +
+ 7 files changed, 821 insertions(+), 127 deletions(-)
+
+diff --git a/python/sglang/srt/entrypoints/openai/protocol.py b/python/sglang/srt/entrypoints/openai/protocol.py
+index cfe7698558..25ce5409a2 100644
+--- a/python/sglang/srt/entrypoints/openai/protocol.py
++++ b/python/sglang/srt/entrypoints/openai/protocol.py
+@@ -992,6 +992,8 @@ class ChatCompletionRequest(PDRoutingFields):
+     _response_parser_tool_grammar: bool = PrivateAttr(default=False)
+     _format_add_generation_prompt: Optional[bool] = PrivateAttr(default=None)
+     _format_add_special_tokens: bool = PrivateAttr(default=False)
++    _continuation_prefix: Optional[str] = PrivateAttr(default=None)
++    _enable_thinking_from_effort: bool = PrivateAttr(default=False)
+ 
+     # Ordered by official OpenAI API documentation
+     # https://platform.openai.com/docs/api-reference/chat/create
+@@ -1034,6 +1036,14 @@ class ChatCompletionRequest(PDRoutingFields):
+     # renders these, while ``tools`` (flattened to ``<namespace>.<function>``) still
+     # drives tool-call parsing.
+     _template_tools: Optional[List[Dict[str, Any]]] = PrivateAttr(default=None)
++    # Set with ``input_ids`` by a caller that rendered them itself: the images the
++    # prompt's placeholders stand for, in order.
++    _input_image_data: Optional[List[Any]] = PrivateAttr(default=None)
++    # Whether ``tools`` are the only tools the rendered prompt shows, so a call
++    # to any other tool is dropped rather than returned.
++    _drops_unlisted_tool_calls: bool = PrivateAttr(default=False)
++    # Whether prompt construction left generation inside an open <think> block.
++    _inline_reasoning_open: Optional[bool] = PrivateAttr(default=None)
+     tool_choice: Union[ToolChoice, Literal["auto", "required", "none"]] = Field(
+         default="auto", examples=["none"]
+     )  # noqa
+@@ -1199,9 +1209,12 @@ class ChatCompletionRequest(PDRoutingFields):
+             raise ValueError(f"{info.field_name} must not be a boolean")
+         return value
+ 
+-    @model_validator(mode="before")
++    @model_validator(mode="wrap")
+     @classmethod
+-    def normalize_reasoning_inputs(cls, values: Dict):
++    def normalize_reasoning_inputs(cls, values, handler):
++        if not isinstance(values, dict):
++            return handler(values)
++        values = values.copy()
+         r = values.get("reasoning")
+         thinking = None
+ 
+@@ -1242,10 +1255,15 @@ class ChatCompletionRequest(PDRoutingFields):
+         elif isinstance(thinking_config, dict) and thinking is None:
+             thinking = True
+ 
++        enable_thinking_from_effort = False
+         if thinking is not None:
+-            ctk = values.get("chat_template_kwargs")
+-            if not isinstance(ctk, dict):
+-                ctk = {}
++            supplied_kwargs = values.get("chat_template_kwargs")
++            ctk = dict(supplied_kwargs) if isinstance(supplied_kwargs, dict) else {}
++            enable_thinking_from_effort = (
++                "enable_thinking" not in ctk
++                and effort is not None
++                and thinking_type is None
++            )
+             # different models check different keys:
+             # - "thinking" for deepseek-v3, kimi_k2
+             # - "enable_thinking" for qwen3, glm45, nemotron_3, interns1
+@@ -1253,7 +1271,9 @@ class ChatCompletionRequest(PDRoutingFields):
+             ctk.setdefault("enable_thinking", thinking)
+             values["chat_template_kwargs"] = ctk
+ 
+-        return values
++        request = handler(values)
++        request._enable_thinking_from_effort = enable_thinking_from_effort
++        return request
+ 
+     @model_validator(mode="before")
+     @classmethod
+@@ -2080,6 +2100,8 @@ class ResponsesRequest(PDRoutingFields):
+     _response_parser_grammar_start: Optional[str] = PrivateAttr(default=None)
+     _response_parser_json_response_format: bool = PrivateAttr(default=False)
+     _response_parser_tool_grammar: bool = PrivateAttr(default=False)
++    _enable_thinking_from_effort: bool = PrivateAttr(default=False)
++    _inline_reasoning_open: bool = PrivateAttr(default=False)
+ 
+     # Core OpenAI API fields (ordered by official documentation)
+     background: Optional[bool] = False
+@@ -2152,16 +2174,15 @@ class ResponsesRequest(PDRoutingFields):
+         "repetition_penalty": 1.0,
+     }
+ 
+-    @model_validator(mode="before")
++    @model_validator(mode="wrap")
+     @classmethod
+-    def normalize_reasoning_to_thinking(cls, values):
++    def normalize_reasoning_to_thinking(cls, values, handler):
+         """Turn reasoning.effort == "none" into a thinking toggle, as
+         ChatCompletionRequest does. Both keys are set: families differ
+         ("thinking" for deepseek/kimi, "enable_thinking" for qwen3/glm)."""
+         if not isinstance(values, dict):
+-            return values
+-        # mode="before", so reasoning is still raw: a dict from JSON, or a
+-        # built param object when constructed in Python.
++            return handler(values)
++        # Inspect the raw dict or the parameter object used by Python callers.
+         r = values.get("reasoning")
+         effort = None
+         if isinstance(r, dict):
+@@ -2169,16 +2190,21 @@ class ResponsesRequest(PDRoutingFields):
+         elif isinstance(r, ResponseReasoningParam):
+             effort = r.effort
+ 
++        enable_thinking_from_effort = False
+         if effort == "none":
++            values = values.copy()
+             existing = values.get("chat_template_kwargs")
+             existing = existing if isinstance(existing, dict) else {}
++            enable_thinking_from_effort = "enable_thinking" not in existing
+             # existing last: an explicit caller value wins.
+             values["chat_template_kwargs"] = {
+                 "thinking": False,
+                 "enable_thinking": False,
+                 **existing,
+             }
+-        return values
++        request = handler(values)
++        request._enable_thinking_from_effort = enable_thinking_from_effort
++        return request
+ 
+     @model_validator(mode="before")
+     @classmethod
+diff --git a/python/sglang/srt/entrypoints/openai/serving_chat.py b/python/sglang/srt/entrypoints/openai/serving_chat.py
+index c08500ff5a..1dd232d05c 100644
+--- a/python/sglang/srt/entrypoints/openai/serving_chat.py
++++ b/python/sglang/srt/entrypoints/openai/serving_chat.py
+@@ -17,6 +17,7 @@ from typing import (
+     Dict,
+     List,
+     Optional,
++    Sequence,
+ )
+ 
+ from sglang.srt.runtime_context import get_model, get_serving
+@@ -100,7 +101,7 @@ from sglang.srt.entrypoints.openai.utils import (
+ )
+ from sglang.srt.entrypoints.request_headers import apply_header_overrides
+ from sglang.srt.environ import envs
+-from sglang.srt.function_call.core_types import ToolCallItem
++from sglang.srt.function_call.core_types import ToolCallItem, ToolCallParseError
+ from sglang.srt.function_call.function_call_parser import FunctionCallParser
+ from sglang.srt.function_call.glm47_moe_detector import Glm47MoeDetector
+ from sglang.srt.function_call.json_array_parser import JsonArrayParser
+@@ -138,7 +139,10 @@ from sglang.srt.parser.response_template import (
+     grammar_holds_calls,
+     tool_close_tokens,
+ )
+-from sglang.srt.parser.template_detection import detect_inline_system_support
++from sglang.srt.parser.template_detection import (
++    detect_inline_system_support,
++    is_qwen4_checkpoint,
++)
+ from sglang.srt.sampling.sampling_params import (
+     set_request_reasoning_end_token_ids,
+     set_request_reasoning_in_grammar,
+@@ -154,6 +158,8 @@ logger = logging.getLogger(__name__)
+ 
+ _MEDIA_CONTENT_PART_TYPES = frozenset({"image_url", "video_url", "audio_url"})
+ _CHAT_TEMPLATE_CACHE_MAX_SIZE = 128
++_QWEN4_THINK_START_TOKEN = "<think>"
++_QWEN4_THINK_END_TOKEN = "</think>"
+ 
+ 
+ class _ClosingStreamingResponse(StreamingResponse):
+@@ -383,6 +389,218 @@ def _build_video_config(request: ChatCompletionRequest) -> dict[str, Any] | None
+     return config or None
+ 
+ 
++_QWEN4_TEMPLATE_KWARGS = ("enable_thinking", "reasoning_effort", "preserve_thinking")
++_QWEN4_CHAT_TEMPLATE_UNSUPPORTED_ERROR = (
++    "Request-supplied chat_template is not supported with Qwen4Tokenizer."
++)
++_QWEN4_REASONING_EFFORTS = {
++    "none": "off",
++    "off": "off",
++    "minimal": "low",
++    "low": "low",
++    "medium": "high",
++    "high": "high",
++    "xhigh": "xhigh",
++    "ultra": "xhigh",
++    "max": "xhigh",
++}
++
++
++def _qwen4_reasoning_effort(effort) -> str:
++    if isinstance(effort, str) and (
++        mapped := _QWEN4_REASONING_EFFORTS.get(effort.lower())
++    ):
++        return mapped
++    if (
++        isinstance(effort, (int, float))
++        and not isinstance(effort, bool)
++        and 0 <= effort <= 0.99
++    ):
++        if effort == 0:
++            return "off"
++        return "low" if effort < 1 / 3 else "high" if effort < 2 / 3 else "xhigh"
++    raise ValueError(
++        f"Unsupported reasoning_effort {effort!r} for Qwen4; expected one of "
++        f"{sorted(_QWEN4_REASONING_EFFORTS)} or a number in [0, 0.99]"
++    )
++
++
++def _qwen4_thinking_kwargs(template_kwargs: dict) -> tuple[bool | None, str | None]:
++    enable = template_kwargs.get("enable_thinking")
++    if enable is not None and not isinstance(enable, bool):
++        raise ValueError(
++            f"Unsupported enable_thinking {enable!r} for Qwen4; expected true or false"
++        )
++    effort = template_kwargs.get("reasoning_effort")
++    if effort is None:
++        return enable, None
++    effort = _qwen4_reasoning_effort(effort)
++    if enable is not None and enable != (effort != "off"):
++        raise ValueError(
++            "Conflicting thinking settings for Qwen4: "
++            f"enable_thinking={enable!r} with reasoning_effort={effort!r}"
++        )
++    return enable, effort
++
++
++def _normalize_qwen4_request(
++    request: ChatCompletionRequest, default_template_kwargs: dict
++) -> None:
++    """Resolve thinking inputs into Qwen4's template kwargs; explicit kwargs win over defaults."""
++    kwargs = dict(request.chat_template_kwargs or {})
++    if request._enable_thinking_from_effort:
++        kwargs.pop("enable_thinking", None)
++    enable, effort = _qwen4_thinking_kwargs(kwargs)
++    if effort is None:
++        if request.reasoning_effort is not None:
++            effort = _qwen4_reasoning_effort(request.reasoning_effort)
++        if enable is False:
++            effort = "off"
++        elif enable is True and effort == "off":
++            effort = None
++    if effort is None:
++        def_enable, def_effort = _qwen4_thinking_kwargs(default_template_kwargs)
++        if def_effort is None and def_enable is False:
++            def_effort = "off"
++        effort = (
++            def_effort
++            if enable is None
++            else (def_effort if def_effort not in (None, "off") else "high")
++        )
++    if effort is not None:
++        kwargs["reasoning_effort"] = effort
++        kwargs["enable_thinking"] = effort != "off"
++        if "thinking" in kwargs:
++            kwargs["thinking"] = kwargs["enable_thinking"]
++    request.chat_template_kwargs = kwargs
++    request.reasoning_effort = None
++    request._enable_thinking_from_effort = False
++
++
++def _token_ids_for(tokenizer: Any, token: str) -> list[int] | None:
++    unk_id = getattr(tokenizer, "unk_token_id", None)
++    if callable(convert := getattr(tokenizer, "convert_tokens_to_ids", None)):
++        tid = convert(token)
++        if type(tid) is int and tid >= 0 and tid != unk_id:
++            return [tid]
++    if not callable(encode := getattr(tokenizer, "encode", None)):
++        return None
++    try:
++        ids = encode(token, add_special_tokens=False)
++    except TypeError:
++        try:
++            ids = encode(token)
++        except Exception:
++            return None
++    except Exception:
++        return None
++    if hasattr(ids, "tolist"):
++        ids = ids.tolist()
++    if (
++        isinstance(ids, list)
++        and ids
++        and ids != [unk_id]
++        and all(type(tid) is int and tid >= 0 for tid in ids)
++    ):
++        return ids
++    return None
++
++
++def _text_opens_inline_reasoning(prompt: str, start_tok: str, end_tok: str) -> bool:
++    if not prompt:
++        return False
++    turn = max(prompt.rfind("<|im_start|>"), prompt.rfind("<|im_end|>"))
++    tail = prompt[turn:] if turn != -1 else prompt
++    pos = tail.find(start_tok)
++    return pos != -1 and end_tok not in tail[pos + len(start_tok) :]
++
++
++def _prompt_opens_inline_reasoning(
++    tokenizer: Any,
++    prompt_ids: list[int],
++    start_tok: str,
++    end_tok: str,
++    fallback_prompt: str = "",
++) -> bool:
++    """Infer in token-ID space whether a prompt leaves generation inside <think>."""
++    if not prompt_ids or tokenizer is None:
++        return _text_opens_inline_reasoning(fallback_prompt, start_tok, end_tok)
++
++    start_seq = _token_ids_for(tokenizer, start_tok)
++    end_seq = _token_ids_for(tokenizer, end_tok)
++    if start_seq and end_seq and start_seq != end_seq:
++
++        def _find(sub: list[int], start: int) -> int:
++            n = len(sub)
++            if n == 1:
++                try:
++                    return prompt_ids.index(sub[0], start)
++                except ValueError:
++                    return -1
++            for i in range(start, len(prompt_ids) - n + 1):
++                if prompt_ids[i : i + n] == sub:
++                    return i
++            return -1
++
++        turn = 0
++        for btok in ("<|im_start|>", "<|im_end|>"):
++            bseq = _token_ids_for(tokenizer, btok)
++            if bseq and bseq not in (start_seq, end_seq):
++                n = len(bseq)
++                for i in range(len(prompt_ids) - n, -1, -1):
++                    if prompt_ids[i : i + n] == bseq:
++                        turn = max(turn, i + n)
++                        break
++        pos = _find(start_seq, turn)
++        return pos != -1 and _find(end_seq, pos + len(start_seq)) == -1
++
++    if fallback_prompt:
++        return _text_opens_inline_reasoning(fallback_prompt, start_tok, end_tok)
++    if not callable(decode := getattr(tokenizer, "decode", None)):
++        return False
++    try:
++        decoded = decode(prompt_ids, skip_special_tokens=False)
++    except TypeError:
++        decoded = decode(prompt_ids)
++    return (
++        _text_opens_inline_reasoning(decoded, start_tok, end_tok)
++        if isinstance(decoded, str)
++        else False
++    )
++
++
++class _InlineThinkSplitter:
++    """Keep a Qwen4 think span inline in content while shielding tool parsing."""
++
++    __slots__ = ("_end_token", "_end_first", "_max_prefix_len", "in_reasoning", "_buf")
++
++    def __init__(self, end_token: str, in_reasoning: bool):
++        self._end_token = end_token
++        self._end_first = end_token[0]
++        self._max_prefix_len = len(end_token) - 1
++        self.in_reasoning = in_reasoning
++        self._buf = ""
++
++    def feed(self, delta: str, *, finishing: bool) -> tuple[str, str]:
++        if not self.in_reasoning:
++            return "", delta
++        text = self._buf + delta if self._buf else delta
++        self._buf = ""
++        if self._end_token in text:
++            head, sep, tail = text.partition(self._end_token)
++            self.in_reasoning = False
++            return head + sep, tail
++        if finishing or not self._max_prefix_len:
++            return text, ""
++        pos = text.find(self._end_first, max(0, len(text) - self._max_prefix_len))
++        while pos != -1:
++            if self._end_token.startswith(text[pos:]):
++                self._buf = text[pos:]
++                return text[:pos], ""
++            pos = text.find(self._end_first, pos + 1)
++        return text, ""
++
++
+ class OpenAIServingChat(OpenAIServingBase):
+     """Handler for /v1/chat/completions requests"""
+ 
+@@ -452,6 +670,25 @@ class OpenAIServingChat(OpenAIServingBase):
+             and self.tokenizer_manager.model_config.hf_config.model_type
+             == "minimax_m3_vl"
+         )
++        self.is_gigachat4 = (
++            hasattr(self.tokenizer_manager.model_config, "hf_config")
++            and hasattr(self.tokenizer_manager.model_config.hf_config, "model_type")
++            and self.tokenizer_manager.model_config.hf_config.model_type == "gigachat4"
++        )
++        self.is_qwen4_tokenizer = any(
++            cls.__name__.startswith("Qwen4Tokenizer")
++            for cls in type(getattr(self.tokenizer_manager, "tokenizer", None)).__mro__
++        )
++        # The checkpoint's tokenizer-compat/ Jinja template takes the same thinking
++        # kwargs as Qwen4Tokenizer but loads as a generic fast tokenizer.
++        self.uses_qwen4_thinking_kwargs = (
++            self.is_qwen4_tokenizer
++            or self.reasoning_parser == "qwen4"
++            or (
++                hasattr(self.tokenizer_manager.model_config, "hf_config")
++                and is_qwen4_checkpoint(self.tokenizer_manager.model_config.hf_config)
++            )
++        )
+ 
+         # Which Python-based chat encoder (if any) bypasses apply_chat_template.
+         # Values: "dsv32", "dsv4", or custom values set by subclass. None for default.
+@@ -473,7 +710,14 @@ class OpenAIServingChat(OpenAIServingBase):
+             )
+         except Exception:
+             self._tokenizer_auto_adds_specials = True
+-        self._prompt_text_round_trip_is_lossy = self._probe_prompt_text_round_trip()
++        # Qwen4Tokenizer encodes message text with special tokens disabled; a
++        # rendered string re-encodes any control-token text in it as control ids,
++        # which the probe's plain message cannot show.
++        self._prompt_text_round_trip_is_lossy = (
++            self.is_qwen4_tokenizer or self._probe_prompt_text_round_trip()
++        )
++        # dsmlang backport of #55683: v1.0.0 has no mistral-common / answer-frame paths.
++        self._uses_mistral_common_tokenizer = False
+         self._template_reads_reasoning_content = (
+             self._chat_template_reads_reasoning_content()
+         )
+@@ -594,6 +838,9 @@ class OpenAIServingChat(OpenAIServingBase):
+         python_template = self.template_manager.python_chat_template
+         if python_template is not None:
+             return python_template.supports_inline_system
++        if self.is_qwen4_tokenizer:
++            # Its Python encoder renders a system message wherever it appears.
++            return True
+         tokenizer = self.tokenizer_manager.tokenizer
+         return tokenizer is not None and detect_inline_system_support(
+             tokenizer.chat_template
+@@ -819,6 +1066,11 @@ class OpenAIServingChat(OpenAIServingBase):
+         wire: chat_encoding_adapters.ChatWireResponse = (
+             chat_encoding_adapters.OPENAI_CHAT_WIRE
+         ),
++        *,
++        finish_reason: dict[str, Any] | None = None,
++        stop_token_ids: list[int] | None = None,
++        tool_call_parsing_active: bool | None = None,
++        inline_think_splitters: dict[int, _InlineThinkSplitter | None] | None = None,
+     ) -> AsyncGenerator[str, None]:
+         """Generate SSE chunks for streaming content."""
+         encoding_output = self._encoding_output()
+@@ -858,6 +1110,7 @@ class OpenAIServingChat(OpenAIServingBase):
+         remaining_logprobs = choice_logprobs
+ 
+         finishing = finish_reason_type is not None and finish_reason_type != "abort"
++        in_inline_reasoning = False
+         # Handle reasoning content
+         if self.reasoning_parser and request.separate_reasoning:
+             reasoning_text, delta = self._process_reasoning_stream(
+@@ -908,10 +1161,54 @@ class OpenAIServingChat(OpenAIServingBase):
+                     index=index,
+                     reasoning_content="",
+                 )
++        elif inline_think_splitters is not None:
++            splitter = inline_think_splitters.get(index)
++            if splitter is not None:
++                # Drain any held </think> prefix on graceful abort too.
++                inline_content, delta = splitter.feed(
++                    delta, finishing=finish_reason_type is not None
++                )
++                in_inline_reasoning = splitter.in_reasoning
++                if not in_inline_reasoning:
++                    inline_think_splitters[index] = None
++                if inline_content:
++                    usage = None
++                    if continuous_usage_stats:
++                        usage = UsageProcessor.calculate_token_usage(
++                            prompt_tokens=prompt_tokens.get(index, 0),
++                            reasoning_tokens=reasoning_tokens.get(index, 0),
++                            completion_tokens=completion_tokens.get(index, 0),
++                            cached_tokens=self._continuous_usage_cached_details(
++                                content
++                            ),
++                        ).model_dump()
++
++                    yield build_sse_content(
++                        omit_null_reasoning=wire.omit_null_delta,
++                        chunk_id=wire.response_id(content["meta_info"]["id"]),
++                        created=created,
++                        model=request.model,
++                        index=index,
++                        content=inline_content,
++                        logprobs=remaining_logprobs,
++                        usage=usage,
++                        internal_content=wire.internal_content(
++                            index, inline_content, kind="content"
++                        ),
++                    )
++                    remaining_logprobs = None
+ 
+         # Handle tool calls
+-        if self._tool_call_parsing_active(request) and not self._answer_started(
+-            reasoning_parser_dict.get(index)
++        if tool_call_parsing_active is None:
++            tool_call_parsing_active = self._tool_call_parsing_active(request)
++        if (
++            tool_call_parsing_active
++            and not in_inline_reasoning
++            and not (
++                self.reasoning_parser
++                and request.separate_reasoning
++                and self._answer_started(reasoning_parser_dict.get(index))
++            )
+         ):
+             async for chunk in self._process_tool_call_stream(
+                 index,
+@@ -924,6 +1221,8 @@ class OpenAIServingChat(OpenAIServingBase):
+                 continuous_usage_stats=continuous_usage_stats,
+                 flush=finishing,
+                 wire=wire,
++                finish_reason=finish_reason,
++                stop_token_ids=stop_token_ids,
+             ):
+                 if chunk:
+                     yield chunk
+@@ -1009,11 +1308,84 @@ class OpenAIServingChat(OpenAIServingBase):
+     def _answer_started(reasoning_parser: ReasoningParser | None) -> bool:
+         """Whether the output opened the answer that the template's grammar
+         admits instead of calls, after which no text is a call."""
+-        return reasoning_parser is not None and (
+-            isinstance(reasoning_parser.detector, ResponseTemplateReasoningDetector)
++        return (
++            reasoning_parser is not None
++            and isinstance(reasoning_parser.detector, ResponseTemplateReasoningDetector)
+             and reasoning_parser.detector.answer_started
+         )
+ 
++    def _inline_think_tokens(self) -> tuple[str, str]:
++        if self._reasoning_detector is not None:
++            return (
++                self._reasoning_detector.think_start_token,
++                self._reasoning_detector.think_end_token,
++            )
++        return _QWEN4_THINK_START_TOKEN, _QWEN4_THINK_END_TOKEN
++
++    def _qwen4_inline_thinking_enabled(self, request: ChatCompletionRequest) -> bool:
++        ctk = request.chat_template_kwargs or {}
++        for enable, effort in (
++            (ctk.get("enable_thinking"), ctk.get("reasoning_effort")),
++            (None, request.reasoning_effort),
++            (
++                self.default_chat_template_kwargs.get("enable_thinking"),
++                self.default_chat_template_kwargs.get("reasoning_effort"),
++            ),
++        ):
++            if enable is not None:
++                return bool(enable)
++            if effort is not None:
++                return not (
++                    (isinstance(effort, str) and effort.lower() in ("off", "none"))
++                    or (
++                        isinstance(effort, (int, float))
++                        and not isinstance(effort, bool)
++                        and effort == 0
++                    )
++                )
++        return True
++
++    def _starts_in_inline_reasoning(
++        self,
++        request: ChatCompletionRequest,
++        *,
++        tool_call_parsing: bool | None = None,
++    ) -> bool:
++        if (
++            not self.uses_qwen4_thinking_kwargs
++            or (self.reasoning_parser and request.separate_reasoning)
++            or not (
++                self._tool_call_parsing_active(request)
++                if tool_call_parsing is None
++                else tool_call_parsing
++            )
++        ):
++            return False
++        if request._inline_reasoning_open is not None:
++            return request._inline_reasoning_open
++        start_tok, end_tok = self._inline_think_tokens()
++        if request.input_ids is not None:
++            return _prompt_opens_inline_reasoning(
++                getattr(self.tokenizer_manager, "tokenizer", None),
++                request.input_ids,
++                start_tok,
++                end_tok,
++            )
++        force_reasoning = self.template_manager.force_reasoning or (
++            self._get_reasoning_from_request(request)
++            if self.reasoning_parser
++            else (
++                self.template_manager.chat_template_name is None
++                and self._qwen4_inline_thinking_enabled(request)
++            )
++        )
++        return force_reasoning and not (
++            request.continue_final_message
++            and request.messages
++            and request.messages[-1].role == "assistant"
++            and end_tok in request.continuation_prefix()
++        )
++
+     def _validate_request(
+         self,
+         request: ChatCompletionRequest,
+@@ -1027,12 +1399,17 @@ class OpenAIServingChat(OpenAIServingBase):
+         if (
+             request.chat_template_kwargs
+             and "chat_template" in request.chat_template_kwargs
+-            and not get_serving().trust_request_chat_template
+         ):
+-            return (
+-                "Request-supplied chat_template is not allowed. Start the server "
+-                "with --trust-request-chat-template to permit it."
+-            )
++            if not get_serving().trust_request_chat_template:
++                return (
++                    "Request-supplied chat_template is not allowed. Start the server "
++                    "with --trust-request-chat-template to permit it."
++                )
++            if (
++                self.is_qwen4_tokenizer
++                and request.chat_template_kwargs.get("chat_template") is not None
++            ):
++                return _QWEN4_CHAT_TEMPLATE_UNSUPPORTED_ERROR
+ 
+         if request.return_sampling_mask and not request.return_meta_info:
+             return "return_sampling_mask requires return_meta_info=true."
+@@ -1160,17 +1537,21 @@ class OpenAIServingChat(OpenAIServingBase):
+         pre-rendered input_ids with single placeholder ids and leave the text
+         empty; pass those through rather than re-tokenizing an empty prompt.
+         """
+-        # A lossy text round-trip makes the rendered prompt unusable, so send the
+-        # ids instead. Only when nothing needs placeholder expansion: with media
+-        # attached the MM processor still has to tokenize the text itself.
++        # Lossy tokenizers must preserve control-token IDs. Media usually needs text
++        # expansion; Qwen4 processors and mistral-common image placeholders can be
++        # expanded from IDs.
++        has_media = (
++            processed_messages.image_data
++            or processed_messages.video_data
++            or processed_messages.audio_data
++        )
+         prefers_prompt_ids = (
+             self._prompt_text_round_trip_is_lossy
+             and isinstance(processed_messages.prompt_ids, list)
+             and processed_messages.prompt_ids
+-            and not (
+-                processed_messages.image_data
+-                or processed_messages.video_data
+-                or processed_messages.audio_data
++            and (
++                getattr(self, "is_qwen4_tokenizer", False)
++                or not has_media
+             )
+         )
+         if (
+@@ -1223,7 +1604,9 @@ class OpenAIServingChat(OpenAIServingBase):
+                 request.return_output_ids_in_sglext = True
+ 
+         reasoning_effort = None
+-        if not uses_hunyuan_reasoning_effort(
++        # dsmlang backport of #55683: Qwen4 resolves reasoning_effort together with
++        # its template kwargs in _process_messages; popping it here would drop it.
++        if not self.uses_qwen4_thinking_kwargs and not uses_hunyuan_reasoning_effort(
+             self.reasoning_parser, self.template_manager.reasoning_config
+         ):
+             reasoning_effort = (
+@@ -1744,17 +2127,26 @@ class OpenAIServingChat(OpenAIServingBase):
+             # Settle the request's own thinking and effort first; server defaults
+             # only fill what it left unset.
+             _normalize_minimax_m3_request(request)
++        if self.uses_qwen4_thinking_kwargs:
++            # dsmlang backport of #55683: as for M3, the request's own inputs
++            # settle before defaults merge in.
++            _normalize_qwen4_request(request, self.default_chat_template_kwargs)
+         if self.default_chat_template_kwargs:
+             ctk = dict(request.chat_template_kwargs or {})
+             for k, v in self.default_chat_template_kwargs.items():
+                 ctk.setdefault(k, v)
+             request.chat_template_kwargs = ctk
+-            effort = ctk.get("reasoning_effort")
+-            if effort is not None and request.reasoning_effort is None:
+-                request.reasoning_effort = effort
++        effort = (request.chat_template_kwargs or {}).get("reasoning_effort")
++        if effort is not None and request.reasoning_effort is None:
++            request.reasoning_effort = effort
+ 
+         if self.is_minimax_m3:
+             _normalize_minimax_m3_request(request)
++        if self.uses_qwen4_thinking_kwargs:
++            # The merge copied the resolved effort back onto the request.
++            _normalize_qwen4_request(request, self.default_chat_template_kwargs)
++        if self.is_qwen4_tokenizer and self.reasoning_parser:
++            request.skip_special_tokens = False
+ 
+         normalize_hunyuan_reasoning_effort(
+             request, self.reasoning_parser, self.template_manager.reasoning_config
+@@ -1767,14 +2159,62 @@ class OpenAIServingChat(OpenAIServingBase):
+         self._patch_reasoning_skip_special_tokens(request)
+ 
+         thinking_mode = self._get_reasoning_from_request(request)
++        effective_tools = self._effective_tools(request)
++
++        tools = None
++        if effective_tools and request.tool_choice != "none":
++            request.skip_special_tokens = False
++            if not isinstance(request.tool_choice, str):
++                tools = [
++                    item.model_dump()
++                    for item in request.tools or []
++                    if item.function.name == request.tool_choice.function.name
++                ] or None
++            elif request.tools:
++                tools = [item.model_dump() for item in request.tools]
++                if self.tool_call_parser == "muse" and request._template_tools:
++                    tools = request._template_tools
++
++        # When input_ids are provided, skip template tokenization entirely;
++        # only stop tokens and tool_call_constraint are needed.
++        if request.input_ids is not None:
++            result = MessageProcessingResult(
++                prompt="",
++                prompt_ids=request.input_ids,
++                image_data=request._input_image_data,
++                audio_data=None,
++                video_data=None,
++                modalities=[],
++                stop=request.stop or [],
++            )
++        elif self.template_manager.chat_template_name is None:
++            result = self._apply_jinja_template(request, tools, is_multimodal)
++        else:
++            result = self._apply_conversation_template(request, is_multimodal)
++
++        # Share one prompt-derived state across XGrammar and inline output parsing.
++        prompt_opens_reasoning = False
++        if self.uses_qwen4_thinking_kwargs:
++            start_tok, end_tok = self._inline_think_tokens()
++            prompt_opens_reasoning = _prompt_opens_inline_reasoning(
++                getattr(self.tokenizer_manager, "tokenizer", None),
++                result.prompt_ids,
++                start_tok,
++                end_tok,
++                result.prompt if isinstance(result.prompt, str) else "",
++            )
++            request._inline_reasoning_open = prompt_opens_reasoning
++
+         # SGLang's ReasonerGrammarBackend owns the reasoning prefix
+         # when --reasoning-parser is configured, so builtin xgrammar
+         # tags must describe only the post-reasoning tool-call suffix.
+-        xgrammar_reasoning = thinking_mode and (self.reasoning_parser is None)
++        xgrammar_reasoning = (
++            prompt_opens_reasoning if self.uses_qwen4_thinking_kwargs else thinking_mode
++        ) and (self.reasoning_parser is None)
+         tool_call_constraint = None
+         template_tool_parser = None
++        tool_call_stop = None
+ 
+-        effective_tools = self._effective_tools(request)
+         # A grammar reaching its terminal state ends generation regardless of
+         # `ignore_eos`, so only install it when the request allows tool calls.
+         glm_constraint = (
+@@ -1797,25 +2237,11 @@ class OpenAIServingChat(OpenAIServingBase):
+                 ),
+             )
+ 
+-        # Apply chat template and its stop strings
+-        tools = None
+-        tool_call_stop = None
+         required_parsed_natively = glm_constraint
+         kimi_k3_tool_grammar = (
+             self.chat_encoding_spec == "kimi_k3" and self.tool_call_parser == "kimi_k3"
+         )
+         if effective_tools and request.tool_choice != "none":
+-            request.skip_special_tokens = False
+-            if not isinstance(request.tool_choice, str):
+-                tools = [
+-                    item.model_dump()
+-                    for item in request.tools or []
+-                    if item.function.name == request.tool_choice.function.name
+-                ] or None
+-            elif request.tools:
+-                tools = [item.model_dump() for item in request.tools]
+-                if self.tool_call_parser == "muse" and request._template_tools:
+-                    tools = request._template_tools
+             if self.tool_call_parser and not glm_constraint:
+                 parser = FunctionCallParser(
+                     effective_tools,
+@@ -1894,23 +2320,6 @@ class OpenAIServingChat(OpenAIServingBase):
+             if tag is not None:
+                 tool_call_constraint = ("structural_tag", tag)
+ 
+-        # When input_ids are provided, skip template tokenization entirely;
+-        # only stop tokens and tool_call_constraint are needed.
+-        if request.input_ids is not None:
+-            result = MessageProcessingResult(
+-                prompt="",
+-                prompt_ids=request.input_ids,
+-                image_data=None,
+-                audio_data=None,
+-                video_data=None,
+-                modalities=[],
+-                stop=request.stop or [],
+-            )
+-        elif self.template_manager.chat_template_name is None:
+-            result = self._apply_jinja_template(request, tools, is_multimodal)
+-        else:
+-            result = self._apply_conversation_template(request, is_multimodal)
+-
+         if tool_call_stop is not None:
+             if isinstance(result.stop, str):
+                 result.stop = [result.stop]
+@@ -2128,6 +2537,14 @@ class OpenAIServingChat(OpenAIServingBase):
+                         self.tokenizer_manager.served_model_name,
+                         request.reasoning_effort,
+                     )
++            if self.is_qwen4_tokenizer:
++                if extra_template_kwargs.get("chat_template") is not None:
++                    raise ValueError(_QWEN4_CHAT_TEMPLATE_UNSUPPORTED_ERROR)
++                extra_template_kwargs = {
++                    k: v
++                    for k, v in extra_template_kwargs.items()
++                    if k in _QWEN4_TEMPLATE_KWARGS
++                }
+ 
+             # Split apply_chat_template(tokenize=True) into render + encode so we
+             # can skip add_special_tokens=False on tokenizers that don't auto-add
+@@ -2498,6 +2915,16 @@ class OpenAIServingChat(OpenAIServingBase):
+                 raw_request is not None
+                 and raw_request.headers.get("x-sglext-ids-framed") == "1"
+             )
++            tool_call_parsing_active = self._tool_call_parsing_active(request)
++            inline_think_splitters: dict[int, _InlineThinkSplitter | None] | None = None
++            if tool_call_parsing_active and self._starts_in_inline_reasoning(
++                request, tool_call_parsing=True
++            ):
++                end_token = self._inline_think_tokens()[1]
++                inline_think_splitters = {
++                    i: _InlineThinkSplitter(end_token, True) for i in range(request.n)
++                }
++            stop_token_ids = request.stop_token_ids
+ 
+             async for content in stream:
+                 index = content.get("index", 0)
+@@ -2651,6 +3078,10 @@ class OpenAIServingChat(OpenAIServingBase):
+                     reasoning_tokens=reasoning_tokens,
+                     completion_tokens=completion_tokens,
+                     wire=wire,
++                    finish_reason=finish_reason,
++                    stop_token_ids=stop_token_ids,
++                    tool_call_parsing_active=tool_call_parsing_active,
++                    inline_think_splitters=inline_think_splitters,
+                 ):
+                     yield chunk
+ 
+@@ -2814,6 +3245,10 @@ class OpenAIServingChat(OpenAIServingBase):
+                 )
+                 for chunk in end_frames(close_open_choices=True):
+                     yield chunk
++            elif isinstance(e, ToolCallParseError):
++                logger.warning("Request %s: %s", adapted_request.rid, e)
++                error = self.create_streaming_error_response(str(e), e.error_type, 500)
++                yield f"data: {error}\n\n"
+             else:
+                 error = self.create_streaming_error_response(str(e))
+                 yield f"data: {error}\n\n"
+@@ -2966,6 +3401,7 @@ class OpenAIServingChat(OpenAIServingBase):
+             reasoning_text = None
+             tool_calls = None
+             answer_started = False
++            inline_reasoning_prefix = ""
+             if encoding_output is not None:
+                 reasoning_text, text, tool_calls, finish_reason = (
+                     encoding_output.parse_chat_response(
+@@ -2997,6 +3433,14 @@ class OpenAIServingChat(OpenAIServingBase):
+                         err_type="InternalServerError",
+                         status_code=500,
+                     )
++            elif self._starts_in_inline_reasoning(request):
++                head, sep, tail = text.partition(self._inline_think_tokens()[1])
++                if sep:
++                    inline_reasoning_prefix = head + sep
++                    text = tail
++                else:
++                    inline_reasoning_prefix = text
++                    text = ""
+ 
+             # Handle tool calls
+             effective_tools = self._effective_tools(request)
+@@ -3004,20 +3448,31 @@ class OpenAIServingChat(OpenAIServingBase):
+                 encoding_output is None
+                 and self._tool_call_parsing_active(request)
+                 and not answer_started
++                and not (inline_reasoning_prefix and not text)
+             ):
+                 history_tool_calls_cnt = self._get_history_tool_calls_cnt(request)
+-                tool_calls, text, finish_reason = self._process_tool_calls(
+-                    text,
+-                    effective_tools,
+-                    finish_reason,
+-                    request.tool_choice,
+-                    history_tool_calls_cnt,
+-                    request._response_parser_prefix,
+-                    grammar_holds_calls(
+-                        request._response_parser_tool_grammar,
+-                        request._response_parser_grammar_start,
+-                    ),
+-                )
++                try:
++                    tool_calls, text, finish_reason = self._process_tool_calls(
++                        text,
++                        effective_tools,
++                        finish_reason,
++                        request.tool_choice,
++                        history_tool_calls_cnt,
++                        request._response_parser_prefix,
++                        grammar_holds_calls(
++                            request._response_parser_tool_grammar,
++                            request._response_parser_grammar_start,
++                        ),
++                        stop_token_ids=request.stop_token_ids,
++                    )
++                except ToolCallParseError as e:
++                    logger.warning("Request %s: %s", ret_item["meta_info"]["id"], e)
++                    return self.create_error_response(
++                        str(e), err_type=e.error_type, status_code=500
++                    )
++
++            if inline_reasoning_prefix:
++                text = inline_reasoning_prefix + (text or "")
+ 
+             # Extract prompt_token_ids if requested
+             choice_prompt_token_ids = (
+@@ -3231,6 +3686,7 @@ class OpenAIServingChat(OpenAIServingBase):
+         history_tool_calls_cnt: int = 0,
+         response_parser_prefix: str = "",
+         constrained: bool = False,
++        stop_token_ids: Sequence[int] | None = None,
+     ) -> ToolCallProcessingResult:
+         """Process tool calls in the response"""
+ 
+@@ -3253,6 +3709,9 @@ class OpenAIServingChat(OpenAIServingBase):
+             if should_try_parser and parser.has_tool_call(text):
+                 try:
+                     text, call_info_list = parser.parse_non_stream(text)
++                    parser.raise_for_unparsed_call(
++                        finish_reason, stop_token_ids=stop_token_ids
++                    )
+                     if not call_info_list:
+                         logger.warning(
+                             "Tool call marker present but no complete call parsed "
+@@ -3287,6 +3746,8 @@ class OpenAIServingChat(OpenAIServingBase):
+                         finish_reason["type"] = "tool_calls"
+                         finish_reason["matched"] = None
+                     return ToolCallProcessingResult(tool_calls, text, finish_reason)
++                except ToolCallParseError:
++                    raise
+                 except Exception as e:
+                     logger.error(f"Tool call parsing error: {e}")
+                     return ToolCallProcessingResult(None, text, finish_reason)
+@@ -3459,9 +3920,18 @@ class OpenAIServingChat(OpenAIServingBase):
+         :func:`chat_encoding.spec_owns_reasoning_history` for why.
+         """
+         return chat_encoding.spec_owns_reasoning_history(self.chat_encoding_spec) or (
+-            isinstance(self._reasoning_detector, ResponseTemplateReasoningDetector)
+-            and self.template_manager.chat_template_name is None
+-            and self._template_reads_reasoning_content
++            self.template_manager.chat_template_name is None
++            and (
++                # Qwen4Tokenizer has no Jinja template; its Python encoder
++                # renders reasoning_content as the turn's think block.
++                self.is_qwen4_tokenizer
++                or (
++                    isinstance(
++                        self._reasoning_detector, ResponseTemplateReasoningDetector
++                    )
++                    and self._template_reads_reasoning_content
++                )
++            )
+         )
+ 
+     def wrap_reasoning_history(self, reasoning_text: str) -> str:
+@@ -3700,6 +4170,8 @@ class OpenAIServingChat(OpenAIServingBase):
+         wire: chat_encoding_adapters.ChatWireResponse = (
+             chat_encoding_adapters.OPENAI_CHAT_WIRE
+         ),
++        finish_reason: dict[str, Any] | None = None,
++        stop_token_ids: list[int] | None = None,
+     ):
+         """Process tool calls in streaming response.
+ 
+@@ -3755,9 +4227,12 @@ class OpenAIServingChat(OpenAIServingBase):
+                 results.append(parser.finish(effective_tools))
+             segments = [(result.normal_text, result.calls) for result in results]
+         else:
+-            segments = parser.parse_stream_segments(delta)
+-            if flush:
+-                segments.append(parser.parse_stream_end())
++            segments = parser.parse_stream_segments(
++                delta,
++                finished=flush,
++                finish_reason=finish_reason,
++                stop_token_ids=stop_token_ids,
++            )
+ 
+         history_tool_calls_cnt = self._get_history_tool_calls_cnt(request)
+         for normal_text, calls in segments:
+diff --git a/python/sglang/srt/entrypoints/openai/serving_responses.py b/python/sglang/srt/entrypoints/openai/serving_responses.py
+index ab520af679..4fb472cc28 100644
+--- a/python/sglang/srt/entrypoints/openai/serving_responses.py
++++ b/python/sglang/srt/entrypoints/openai/serving_responses.py
+@@ -96,10 +96,11 @@ from sglang.srt.entrypoints.openai.responses_tools.beam import (
+ from sglang.srt.entrypoints.openai.serving_chat import (
+     OpenAIServingChat,
+     _incomplete_tool_call_indices,
++    _InlineThinkSplitter,
+ )
+ from sglang.srt.entrypoints.openai.tool_server import MCPToolServer, ToolServer
+ from sglang.srt.entrypoints.openai.utils import to_openai_style_logprobs
+-from sglang.srt.function_call.core_types import ToolCallItem
++from sglang.srt.function_call.core_types import ToolCallItem, ToolCallParseError
+ from sglang.srt.function_call.function_call_parser import FunctionCallParser
+ from sglang.srt.function_call.json_array_parser import JsonArrayParser
+ from sglang.srt.managers.io_struct import GenerateReqInput
+@@ -228,6 +229,7 @@ class OpenAIServingResponses(OpenAIServingChat):
+         # with TTL/expiration to prevent memory leaks
+         self.response_store: dict[str, ResponsesResponse] = {}
+         self.response_store_lock = asyncio.Lock()
++        self._active_stream_owners: dict[str, object] = {}
+ 
+         # Message storage for conversation continuity
+         # Note: In production, this should use a proper storage backend (Redis, database)
+@@ -742,6 +744,11 @@ class OpenAIServingResponses(OpenAIServingChat):
+             request, prev_response, tool_adapter=tool_adapter
+         )
+ 
++        chat_template_kwargs = request.chat_template_kwargs
++        if self.uses_qwen4_thinking_kwargs and request._enable_thinking_from_effort:
++            # Let Chat resolve the toggle from the original thinking inputs.
++            chat_template_kwargs = dict(chat_template_kwargs or {})
++            chat_template_kwargs.pop("enable_thinking", None)
+         chat_tools = self._response_tools_to_chat_tools(request)
+         chat_request = ChatCompletionRequest(
+             model=request.model,
+@@ -759,8 +766,16 @@ class OpenAIServingResponses(OpenAIServingChat):
+                 else True
+             ),
+             stop=request.stop,
+-            reasoning_effort=(request.reasoning.effort if request.reasoning else None),
+-            chat_template_kwargs=request.chat_template_kwargs,
++            reasoning_effort=(
++                request.reasoning.effort
++                if request.reasoning
++                and (
++                    not self.uses_qwen4_thinking_kwargs
++                    or "effort" in request.reasoning.model_fields_set
++                )
++                else None
++            ),
++            chat_template_kwargs=chat_template_kwargs,
+         )
+         chat_request._template_tools = self._response_tools_to_template_tools(request)
+ 
+@@ -783,6 +798,9 @@ class OpenAIServingResponses(OpenAIServingChat):
+             if chat_request.chat_template_kwargs is not None
+             else None
+         )
++        if self.uses_qwen4_thinking_kwargs:
++            request._enable_thinking_from_effort = False
++            request._inline_reasoning_open = bool(chat_request._inline_reasoning_open)
+ 
+         _, engine_prompt = self._engine_prompt(processed_messages, is_multimodal)
+         request_prompts = [engine_prompt]
+@@ -895,24 +913,30 @@ class OpenAIServingResponses(OpenAIServingChat):
+                 if request.is_include_output_logprobs() and isinstance(meta_info, dict)
+                 else None
+             )
+-            output = self._make_response_output_items(
+-                request,
+-                self._settle_response_template_stop(
+-                    final_res["text"],
+-                    (
+-                        meta_info.get("finish_reason")
+-                        if isinstance(meta_info, dict)
+-                        else None
+-                    ),
++            try:
++                output = self._make_response_output_items(
+                     request,
+-                    final_res["text"],
+-                ),
+-                tokenizer,
+-                output_logprobs=output_logprobs,
+-                require_reasoning=require_reasoning,
+-                output_ids=final_res.get("output_ids"),
+-                finish_reason=meta_info.get("finish_reason") if meta_info else None,
+-            )
++                    self._settle_response_template_stop(
++                        final_res["text"],
++                        (
++                            meta_info.get("finish_reason")
++                            if isinstance(meta_info, dict)
++                            else None
++                        ),
++                        request,
++                        final_res["text"],
++                    ),
++                    tokenizer,
++                    output_logprobs=output_logprobs,
++                    require_reasoning=require_reasoning,
++                    output_ids=final_res.get("output_ids"),
++                    finish_reason=meta_info.get("finish_reason") if meta_info else None,
++                )
++            except ToolCallParseError as e:
++                logger.warning("Request %s: %s", request.request_id, e)
++                return self.create_error_response(
++                    str(e), err_type=e.error_type, status_code=500
++                )
+ 
+             if meta_info is not None:
+                 num_prompt_tokens = meta_info.get("prompt_tokens", 0)
+@@ -1156,6 +1180,7 @@ class OpenAIServingResponses(OpenAIServingChat):
+                     final_output,
+                     chat_tools,
+                     require_reasoning=require_reasoning,
++                    finish_reason=finish_reason,
+                 )
+             )
+         return self._output_items(
+@@ -1174,10 +1199,12 @@ class OpenAIServingResponses(OpenAIServingChat):
+         chat_tools: list[Tool],
+         *,
+         require_reasoning: bool,
++        finish_reason: Optional[dict[str, Any]] = None,
+     ) -> tuple[Optional[str], Any, list[ToolCallItem], set[int]]:
+         """The reasoning, content and calls, and the indices of calls the
+         output cut off."""
+         tool_parsing = self._tool_parsing_active(request, chat_tools)
++        inline_reasoning_prefix = ""
+         if self.reasoning_parser:
+             reasoning_parser = ReasoningParser(
+                 model_type=self.reasoning_parser,
+@@ -1196,6 +1223,19 @@ class OpenAIServingResponses(OpenAIServingChat):
+         else:
+             reasoning_content = None
+             content = final_output
++            if (
++                content
++                and tool_parsing
++                and self.tool_call_parser
++                and request._inline_reasoning_open
++            ):
++                head, sep, tail = content.partition(self._inline_think_tokens()[1])
++                if sep:
++                    inline_reasoning_prefix = head + sep
++                    content = tail
++                else:
++                    inline_reasoning_prefix = content
++                    content = ""
+ 
+         tool_choice = request.effective_tool_choice()
+         is_required = tool_choice == "required" or isinstance(tool_choice, dict)
+@@ -1222,8 +1262,11 @@ class OpenAIServingResponses(OpenAIServingChat):
+                     content, calls = parser.parse_non_stream(
+                         content, preserve_incomplete=True
+                     )
++                    parser.raise_for_unparsed_call(finish_reason)
+                     incomplete_calls = _incomplete_tool_call_indices(parser)
+                     parsed_via_native = bool(calls)
++                except ToolCallParseError:
++                    raise
+                 except Exception as e:
+                     logger.error("Tool call parsing error: %s", e)
+ 
+@@ -1235,6 +1278,8 @@ class OpenAIServingResponses(OpenAIServingChat):
+             and not detector_owns_format
+         ):
+             content, calls = self._parse_required_tool_json(content)
++        if inline_reasoning_prefix:
++            content = inline_reasoning_prefix + (content or "")
+         return reasoning_content, content, calls, incomplete_calls
+ 
+     def _output_items(
+@@ -1870,11 +1915,29 @@ class OpenAIServingResponses(OpenAIServingChat):
+         if isinstance(response, ORJSONResponse):
+             # If the request has failed, update the status to "failed"
+             response_id = request.request_id
++            error_payload = self._error_from_json_response(response)
+             async with self.response_store_lock:
+                 stored_response = self.response_store.get(response_id)
+                 assert stored_response is not None
+                 if stored_response.status not in ("completed", "cancelled"):
+                     stored_response.status = "failed"
++                    stored_response.error = error_payload
++
++    @staticmethod
++    def _error_from_json_response(response: ORJSONResponse) -> dict[str, str]:
++        try:
++            payload = orjson.loads(response.body)
++        except (orjson.JSONDecodeError, TypeError, ValueError):
++            return {"code": "server_error", "message": ""}
++        if isinstance(payload, dict) and isinstance(payload.get("error"), dict):
++            payload = payload["error"]
++        if not isinstance(payload, dict):
++            return {"code": "server_error", "message": ""}
++        code = payload.get("type") or payload.get("code")
++        return {
++            "code": code if isinstance(code, str) and code else "server_error",
++            "message": str(payload.get("message") or ""),
++        }
+ 
+     async def retrieve_responses(
+         self,
+@@ -2173,6 +2236,12 @@ class OpenAIServingResponses(OpenAIServingChat):
+         response_dict["tools"] = []
+         yield _send_event(f"response.{final_response.status}", response=response_dict)
+ 
++    def _is_response_id_active(self, response_id: str) -> bool:
++        if response_id in self._active_stream_owners:
++            return True
++        stored = self.response_store.get(response_id)
++        return stored is not None and stored.status in ("queued", "in_progress")
++
+     async def responses_stream_generator_non_harmony(
+         self,
+         request: ResponsesRequest,
+@@ -2245,6 +2314,7 @@ class OpenAIServingResponses(OpenAIServingChat):
+         *,
+         require_reasoning: bool,
+         tool_adapter=None,
++        stream_owner: object | None = None,
+     ) -> AsyncGenerator[str, None]:
+         """Stream a /v1/responses response as typed OpenAI SSE events for
+         non-harmony models. Each engine chunk is run through the reasoning
+@@ -2342,6 +2412,16 @@ class OpenAIServingResponses(OpenAIServingChat):
+                 tokenizer=self.tokenizer_manager.tokenizer,
+                 tool_call_parser_active=isinstance(tool_parser, FunctionCallParser),
+             )
++        inline_think_splitter = (
++            _InlineThinkSplitter(self._inline_think_tokens()[1], True)
++            if (
++                token_stream is None
++                and reasoning_parser_obj is None
++                and tool_parser is not None
++                and request._inline_reasoning_open
++            )
++            else None
++        )
+ 
+         current_output_index = -1
+         reasoning_state = {
+@@ -2388,7 +2468,10 @@ class OpenAIServingResponses(OpenAIServingChat):
+             current_output_index += 1
+             item_id = f"rs_{random_uuid()}"
+             reasoning_state.update(
+-                open=True, item_id=item_id, output_index=current_output_index, text=""
++                open=True,
++                item_id=item_id,
++                output_index=current_output_index,
++                text="",
+             )
+             return item_id
+ 
+@@ -2478,7 +2561,10 @@ class OpenAIServingResponses(OpenAIServingChat):
+             current_output_index += 1
+             item_id = f"msg_{random_uuid()}"
+             message_state.update(
+-                open=True, item_id=item_id, output_index=current_output_index, text=""
++                open=True,
++                item_id=item_id,
++                output_index=current_output_index,
++                text="",
+             )
+             return item_id
+ 
+@@ -2763,12 +2849,22 @@ class OpenAIServingResponses(OpenAIServingChat):
+                             )
+                         )
+ 
+-                if not delta and not flush and not token_calls:
++                inline_prefix = ""
++                if inline_think_splitter is not None:
++                    inline_prefix, delta = inline_think_splitter.feed(
++                        delta, finishing=finish_reason is not None
++                    )
++                    if not inline_think_splitter.in_reasoning:
++                        inline_think_splitter = None
++
++                if not inline_prefix and not delta and not flush and not token_calls:
+                     continue
+ 
+                 # Each segment is (text, calls); segments are in generation
+                 # order.
+-                if isinstance(tool_parser, JsonArrayParser):
++                if inline_think_splitter is not None:
++                    segments = [(inline_prefix, [])] if inline_prefix else []
++                elif isinstance(tool_parser, JsonArrayParser):
+                     results = tool_parser.parse_streaming_segments(delta, chat_tools)
+                     if flush:
+                         results.append(tool_parser.finish(chat_tools))
+@@ -2783,6 +2879,8 @@ class OpenAIServingResponses(OpenAIServingChat):
+                         segments.append(tool_parser.parse_stream_end())
+                 else:
+                     segments = [(delta, [])]
++                if inline_prefix and inline_think_splitter is None:
++                    segments = [(inline_prefix, []), *segments]
+ 
+                 def _emit_tool_calls(calls):
+                     nonlocal current_output_index
+@@ -2985,7 +3083,22 @@ class OpenAIServingResponses(OpenAIServingChat):
+                 status="failed",
+                 usage=None,
+             )
+-            failed.error = {"code": "server_error", "message": str(e)}
++            failed.error = {
++                "code": (
++                    e.error_type
++                    if isinstance(e, ToolCallParseError)
++                    else "server_error"
++                ),
++                "message": str(e),
++            }
++            if stream_owner is not None:
++                async with self.response_store_lock:
++                    stored = self.response_store.get(failed.id)
++                    if self._active_stream_owners.get(failed.id) is stream_owner and (
++                        stored is None
++                        or stored.status not in ("queued", "in_progress", "cancelled")
++                    ):
++                        self.response_store[failed.id] = failed
+             yield _send_event(
+                 ResponsesLifecycleEvent(type="response.failed", response=failed)
+             )
+@@ -3026,10 +3139,15 @@ class OpenAIServingResponses(OpenAIServingChat):
+         final_response.error = (
+             self._error_from_finish_reason(finish_reason) or final_response.error
+         )
+-        if self.enable_response_store and request.store:
++        if stream_owner is not None:
+             async with self.response_store_lock:
+                 stored = self.response_store.get(final_response.id)
+-                if stored is None or stored.status != "cancelled":
++                if self._active_stream_owners.get(
++                    final_response.id
++                ) is stream_owner and (
++                    stored is None
++                    or stored.status not in ("queued", "in_progress", "cancelled")
++                ):
+                     self.response_store[final_response.id] = final_response
+                     self.msg_store[final_response.id] = self._response_input_history(
+                         request
+diff --git a/python/sglang/srt/function_call/base_format_detector.py b/python/sglang/srt/function_call/base_format_detector.py
+index 4fe9ff61dc..29219a883c 100644
+--- a/python/sglang/srt/function_call/base_format_detector.py
++++ b/python/sglang/srt/function_call/base_format_detector.py
+@@ -393,6 +393,15 @@ class BaseFormatDetector(ABC):
+         """
+         raise NotImplementedError()
+ 
++    def finish_streaming_segments(
++        self, tools: List[Tool]
++    ) -> List[StreamingParseResult]:
++        """Flush buffered output in generation order.
++
++        dsmlang backport of #52072 (needed by #55683's streaming finish path).
++        """
++        return [self.finish(tools)]
++
+     def finish(self, tools: List[Tool]) -> StreamingParseResult:
+         """Called once when the stream ends; flush any buffered state.
+ 
+diff --git a/python/sglang/srt/function_call/function_call_parser.py b/python/sglang/srt/function_call/function_call_parser.py
+index d226a332ce..62c6b7459e 100644
+--- a/python/sglang/srt/function_call/function_call_parser.py
++++ b/python/sglang/srt/function_call/function_call_parser.py
+@@ -1,6 +1,6 @@
+ import inspect
+ import logging
+-from typing import Dict, List, Literal, Optional, Set, Tuple, Type, Union
++from typing import Dict, List, Literal, Optional, Sequence, Set, Tuple, Type, Union
+ 
+ from sglang.srt.arg_groups.choices import removed_choice_message
+ from sglang.srt.entrypoints.openai.protocol import (
+@@ -232,7 +232,12 @@ class FunctionCallParser:
+             return full_text, []
+ 
+     def parse_stream_segments(
+-        self, chunk_text: str
++        self,
++        chunk_text: str,
++        *,
++        finished: bool = False,
++        finish_reason: Optional[dict] = None,
++        stop_token_ids: Optional[Sequence[int]] = None,
+     ) -> list[Tuple[str, list[ToolCallItem]]]:
+         """Parse a streamed chunk into (normal_text, calls) segments.
+ 
+@@ -241,10 +246,14 @@ class FunctionCallParser:
+         """
+         if not self.tools and not self.detector.parses_without_tools():
+             return [(chunk_text, [])]
+-        return [
+-            (result.normal_text, result.calls)
+-            for result in self.detector.parse_streaming_segments(chunk_text, self.tools)
+-        ]
++        results = self.detector.parse_streaming_segments(chunk_text, self.tools)
++        if finished:
++            results.extend(self.detector.finish_streaming_segments(self.tools))
++            if finish_reason is not None:
++                self.raise_for_unparsed_call(
++                    finish_reason, stop_token_ids=stop_token_ids
++                )
++        return [(result.normal_text, result.calls) for result in results]
+ 
+     def parse_stream_chunk(self, chunk_text: str) -> Tuple[str, list[ToolCallItem]]:
+         """
+@@ -278,21 +287,31 @@ class FunctionCallParser:
+         sp_result = self.detector.finish(self.tools)
+         return sp_result.normal_text, sp_result.calls
+ 
+-    def raise_for_unparsed_call(self, finish_reason: Optional[dict]) -> None:
++    def raise_for_unparsed_call(
++        self,
++        finish_reason: Optional[dict],
++        stop_token_ids: Optional[Sequence[int]] = None,
++    ) -> None:
+         """Raise the ToolCallParseError the detector recorded for a call it
+         dropped, when the model ended the turn itself.
+ 
+-        A response cut by the token limit, an abort or a stop string may end
+-        inside a call; its finish reason already says so.
++        A response cut by the token limit, an abort, a stop string, or a
++        caller stop token id may end inside a call; its finish reason already
++        says so.
+         """
+         error = getattr(self.detector, "parse_error", None)
+         if (
+-            error is not None
+-            and isinstance(finish_reason, dict)
+-            and finish_reason.get("type") == "stop"
+-            and not isinstance(finish_reason.get("matched"), str)
++            error is None
++            or not isinstance(finish_reason, dict)
++            or finish_reason.get("type") != "stop"
+         ):
+-            raise error
++            return
++        matched = finish_reason.get("matched")
++        if isinstance(matched, str):
++            return
++        if stop_token_ids and isinstance(matched, int) and matched in stop_token_ids:
++            return
++        raise error
+ 
+     def get_legacy_structural_tag(
+         self, at_least_one: bool = False
+diff --git a/python/sglang/srt/multimodal/processors/qwen_vl.py b/python/sglang/srt/multimodal/processors/qwen_vl.py
+index 28b6d20a5d..348c3ca9e6 100644
+--- a/python/sglang/srt/multimodal/processors/qwen_vl.py
++++ b/python/sglang/srt/multimodal/processors/qwen_vl.py
+@@ -256,6 +256,10 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
+ 
+         super().__init__(hf_config, server_args, _processor, *args, **kwargs)
+ 
++        # Qwen4VLProcessor expands the media placeholders of the ids it is given.
++        self._hf_processor_takes_input_ids = (
++            type(_processor).__name__ == "Qwen4VLProcessor"
++        )
+         self.IM_START_TOKEN_ID = hf_config.vision_start_token_id
+         self.IM_END_TOKEN_ID = hf_config.vision_end_token_id
+         self.IM_TOKEN_ID = hf_config.image_token_id
+@@ -1057,6 +1061,13 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
+                 do_sample_frames=False,
+             )
+ 
++        if self._hf_processor_takes_input_ids and isinstance(
++            base_output.input_ids, list
++        ):
++            # Re-encoding the decoded prompt would turn control-token text in the
++            # messages into control ids; the processor prefers ids over the text.
++            processor_kwargs["input_ids"] = base_output.input_ids
++
+         mm_items, input_ids, ret = await self.process_and_combine_mm_data_async(
+             base_output, self.mm_tokens, **processor_kwargs
+         )
+diff --git a/test/registered/unit/entrypoints/openai/test_serving_responses.py b/test/registered/unit/entrypoints/openai/test_serving_responses.py
+index 09b4c02a95..3396fb365b 100644
+--- a/test/registered/unit/entrypoints/openai/test_serving_responses.py
++++ b/test/registered/unit/entrypoints/openai/test_serving_responses.py
+@@ -2054,6 +2054,42 @@ class StreamingLogprobsRejectionTestCase(CustomTestCase):
+         body = orjson.loads(result.body)
+         self.assertIn("streaming mode", body["error"]["message"])
+ 
++    def test_qwen4_thinking_and_error_store(self):
++        srv, act = self.serving, Mock(return_value="p")
++        srv.uses_qwen4_thinking_kwargs = srv.enable_response_store = True
++        srv.tool_call_parser, srv.template_manager.chat_template_name = "qwen4", None
++        srv.default_chat_template_kwargs = {"reasoning_effort": "low"}
++        tok = Mock(chat_template="t", apply_chat_template=act)
++        tok.encode, srv.tokenizer_manager.tokenizer = (lambda *_, **__: [1]), tok
++        r = ResponsesRequest(model="m", input="hi", reasoning={"summary": "auto"})
++        asyncio.run(srv._make_request(r, None, tok))
++        eff = act.call_args.kwargs["reasoning_effort"]
++        srv.uses_qwen4_thinking_kwargs, srv.default_chat_template_kwargs = False, {}
++        asyncio.run(srv._make_request(r, None, tok))
++        req, ls = self._function_tool_request(), srv.response_store
++        req.stream, req.store, rid = True, True, req.request_id
++        c = engine_chunk("<tool_call>\n<function=get_weather>\n<parameter=c>", finish=1)
++        evs = event_payloads(StreamFixture(srv, req).run([c]))
++        err = (evs[-1]["response"]["error"]["code"], ls[rid].status)
++        lv = ResponsesResponse.from_request(req, {}, "m", 1, [], "in_progress", None)
++        ls[rid] = lv
++        StreamFixture(srv, req).run([c])
++        for inp, out in (("first", "A"), ("second", "B")):
++            rr = ResponsesRequest(request_id="rep", model="m", input=inp, stream=True)
++            srv._store_history(rr, [])
++            StreamFixture(srv, rr).run([engine_chunk(out, finish=True)])
++        fup = ResponsesRequest(model="m", previous_response_id="rep", input="next")
++        h = [m["content"] for m in srv._construct_input_messages(fup)]
++        q = "<tool_call>\n<function=get_weather>\n<parameter=c>P</parameter></think>OK"
++        req._inline_reasoning_open = True
++        ns = srv._make_response_output_items(req, q, tok, require_reasoning=False)[0]
++        ch = [engine_chunk(q[:-6]), engine_chunk(q, finish=True)]
++        st = event_payloads(StreamFixture(srv, req).run(ch))[-1]["response"]
++        t1, t2 = ns.content[0].text, st["output"][0]["content"][0]["text"]
++        got = (eff, act.call_args.kwargs["enable_thinking"], *err, ls[rid], t1, t2)
++        self.assertEqual(got, ("low", True, "incomplete_tool_call", "failed", lv, q, q))
++        self.assertEqual(h, ["second", [{"type": "text", "text": "B"}], "next"])
++
+ 
+ STORE_DISABLED_MESSAGE = (
+     "Response store is disabled. Stateful Responses require "

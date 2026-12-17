@@ -1,0 +1,202 @@
+From 4c3f9ab9ff3c2910fca440bacae0cc777eec64f6 Mon Sep 17 00:00:00 2001
+From: sieuchuoi <69413051+sieuchuoicb@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 01:07:28 +0700
+Subject: [PATCH 10/17] [Fix] multimodal: Fall back to CPU reliably when image
+ preprocessing runs out of GPU memory (#52230)
+
+Co-authored-by: Mick Qian <mickqian@users.noreply.github.com>
+Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 59920e742c9af24fb88b413c12577d882e5c4a8a)
+---
+ .../multimodal/processors/base_processor.py   | 29 +++++++-----
+ .../srt/multimodal/processors/qwen_vl.py      | 13 +++++-
+ .../srt/multimodal/serving_preprocessing.py   | 11 +++++
+ .../test_qwen_vl_preprocess_chunking.py       | 45 +++++++++++++++++--
+ 4 files changed, 82 insertions(+), 16 deletions(-)
+
+diff --git a/python/sglang/srt/multimodal/processors/base_processor.py b/python/sglang/srt/multimodal/processors/base_processor.py
+index d5e8846aa8..0a331a8e53 100644
+--- a/python/sglang/srt/multimodal/processors/base_processor.py
++++ b/python/sglang/srt/multimodal/processors/base_processor.py
+@@ -43,6 +43,7 @@ from sglang.srt.multimodal.processors.processor_config import MultimodalProcesso
+ from sglang.srt.multimodal.serving_preprocessing import (
+     apply_npu_image_preprocess_patches,
+     fast_image_processor_device,
++    is_cuda_out_of_memory,
+     preprocessing_competes_with_the_scheduler,
+     resolve_auto_mm_processor_worker_num,
+     resolve_hf_image_token_counts,
+@@ -728,19 +729,25 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
+ 
+         try:
+             return self._call_processor(processor, input_text, processor_device, kwargs)
+-        except torch.cuda.OutOfMemoryError:
+-            if not self.retry_on_cpu_after_gpu_oom or kwargs.get("device") in (
+-                None,
+-                "cpu",
++        except RuntimeError as e:
++            failed_device = kwargs.get("device")
++            if (
++                not self.retry_on_cpu_after_gpu_oom
++                or failed_device in (None, "cpu")
++                or not is_cuda_out_of_memory(e)
+             ):
+                 raise
+-            logger.warning(
+-                "Multimodal preprocessing ran out of GPU memory on %s; retrying on CPU",
+-                kwargs["device"],
+-            )
+-            torch.cuda.empty_cache()
+-            kwargs["device"] = "cpu"
+-            return self._call_processor(processor, input_text, "cpu", kwargs)
++        # Retried outside the except block: its traceback keeps the failed
++        # attempt's GPU tensors alive, which empty_cache could not release.
++        logger.warning(
++            "Multimodal preprocessing of %d image(s) ran out of GPU memory on %s; "
++            "retrying on CPU",
++            len(images) if images else 0,
++            failed_device,
++        )
++        torch.cuda.empty_cache()
++        kwargs["device"] = "cpu"
++        return self._call_processor(processor, input_text, "cpu", kwargs)
+ 
+     def _call_processor(self, processor, input_text, processor_device, kwargs) -> dict:
+         with self._temporary_fast_processor_cuda_pool(processor_device):
+diff --git a/python/sglang/srt/multimodal/processors/qwen_vl.py b/python/sglang/srt/multimodal/processors/qwen_vl.py
+index 7225ac60e0..56641eb7e3 100644
+--- a/python/sglang/srt/multimodal/processors/qwen_vl.py
++++ b/python/sglang/srt/multimodal/processors/qwen_vl.py
+@@ -52,6 +52,7 @@ from sglang.srt.multimodal.qwen_vl_media_processing import (
+     smart_nframes as smart_nframes,
+ )
+ from sglang.srt.multimodal.qwen_vl_media_processing import smart_resize as smart_resize
++from sglang.srt.multimodal.serving_preprocessing import is_cuda_out_of_memory
+ from sglang.srt.multimodal.transport.cuda_ipc import (
+     DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
+ )
+@@ -731,8 +732,12 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
+                         processor, entries, image_kwargs, processor_device
+                     )
+                 return self._maybe_offload_features(features), grid
+-            except torch.cuda.OutOfMemoryError:
++            except RuntimeError as e:
++                if not is_cuda_out_of_memory(e):
++                    raise
+                 logger.warning("Qwen-VL image preprocessing OOM; retrying on CPU")
++            # Outside the except block, once the failed attempt's tensors are freed.
++            torch.cuda.empty_cache()
+             return self._run_image_processor_on_cpu(processor, entries, image_kwargs)
+ 
+         feature_parts, grid_parts = [], []
+@@ -748,10 +753,14 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
+                         if isinstance(f, torch.Tensor):
+                             f = f.cpu()
+                     done = True
+-                except torch.cuda.OutOfMemoryError:
++                except RuntimeError as e:
++                    if not is_cuda_out_of_memory(e):
++                        raise
+                     logger.warning(
+                         "Qwen-VL image preprocessing OOM on a chunk; retrying on CPU"
+                     )
++                if not done:
++                    torch.cuda.empty_cache()
+             if not done:
+                 f, g = self._run_image_processor_on_cpu(processor, chunk, image_kwargs)
+             feature_parts.append(f)
+diff --git a/python/sglang/srt/multimodal/serving_preprocessing.py b/python/sglang/srt/multimodal/serving_preprocessing.py
+index f6d98ebd1c..8cab82fd81 100644
+--- a/python/sglang/srt/multimodal/serving_preprocessing.py
++++ b/python/sglang/srt/multimodal/serving_preprocessing.py
+@@ -13,6 +13,17 @@ _is_npu = is_npu()
+ _is_xpu = is_xpu()
+ 
+ 
++def is_cuda_out_of_memory(exc: BaseException) -> bool:
++    """Whether `exc` is a GPU out-of-memory error.
++
++    Matches the caching allocator's OutOfMemoryError and a RuntimeError (such
++    as torch.AcceleratorError) raised by a CUDA call that ran out of memory.
++    """
++    if isinstance(exc, torch.cuda.OutOfMemoryError):
++        return True
++    return isinstance(exc, RuntimeError) and "out of memory" in str(exc).lower()
++
++
+ def preprocessing_competes_with_the_scheduler(
+     processor,
+     *,
+diff --git a/test/registered/unit/multimodal/test_qwen_vl_preprocess_chunking.py b/test/registered/unit/multimodal/test_qwen_vl_preprocess_chunking.py
+index ccecfb9492..c5c858b4c1 100644
+--- a/test/registered/unit/multimodal/test_qwen_vl_preprocess_chunking.py
++++ b/test/registered/unit/multimodal/test_qwen_vl_preprocess_chunking.py
+@@ -65,7 +65,7 @@ class TestOomFallbackEnabled(CustomTestCase):
+ 
+ 
+ class TestChunkedRun(CustomTestCase):
+-    def _make(self, fail_on_gpu=False):
++    def _make(self, fail_on_gpu=False, gpu_error=None):
+         proc = QwenVLImageProcessor.__new__(QwenVLImageProcessor)
+         proc._spatial_merge_size = 2
+         proc.mm_preprocess_cache = SimpleNamespace(enabled=True)
+@@ -75,11 +75,13 @@ class TestChunkedRun(CustomTestCase):
+             "contextlib"
+         ).nullcontext()
+         calls = []
++        if fail_on_gpu and gpu_error is None:
++            gpu_error = lambda: torch.cuda.OutOfMemoryError("oom")  # noqa: E731
+ 
+         def fake_run(processor, entries, kwargs, device):
+             calls.append((len(entries), device))
+-            if fail_on_gpu and device != "cpu":
+-                raise torch.cuda.OutOfMemoryError("oom")
++            if gpu_error is not None and device != "cpu":
++                raise gpu_error()
+             n = len(entries)
+             return torch.arange(n, dtype=torch.float32).repeat_interleave(4).view(
+                 -1, 1
+@@ -130,6 +132,43 @@ class TestChunkedRun(CustomTestCase):
+         self.assertEqual([d for _, d in calls], ["cuda:0", "cpu"])
+         self.assertEqual(g.shape, (2, 3))
+ 
++    def test_cuda_call_oom_falls_back_to_cpu_per_chunk(self):
++        """An OOM from a CUDA call, not the allocator, is a RuntimeError; both
++        the single-call and the per-chunk path must fall back on it."""
++        per = qwen_vl._estimate_preprocess_bytes(
++            Image.new("RGB", (64, 64)),
++            factor=28,
++            min_pixels=4 * 28 * 28,
++            max_pixels=qwen_vl.MAX_PIXELS,
++        )
++        error = lambda: RuntimeError("CUDA error: out of memory")  # noqa: E731
++        for name, budget, expected in [
++            ("single call", None, ["cuda:0", "cpu"]),
++            ("per chunk", per * 2, ["cuda:0", "cpu", "cuda:0", "cpu"]),
++        ]:
++            with self.subTest(name):
++                proc, calls = self._make(gpu_error=error)
++                with patch.object(
++                    qwen_vl,
++                    "_PREPROCESS_GPU_BUDGET_BYTES",
++                    budget or qwen_vl._PREPROCESS_GPU_BUDGET_BYTES,
++                ):
++                    f, g = proc._run_image_processor_chunked(
++                        self._processor(), self._entries(4), {}, "cuda:0"
++                    )
++                self.assertEqual([d for _, d in calls], expected)
++                self.assertEqual(g.shape, (4, 3))
++
++    def test_non_oom_cuda_error_is_raised(self):
++        proc, calls = self._make(
++            gpu_error=lambda: RuntimeError("an illegal memory access")
++        )
++        with self.assertRaises(RuntimeError):
++            proc._run_image_processor_chunked(
++                self._processor(), self._entries(2), {}, "cuda:0"
++            )
++        self.assertEqual([d for _, d in calls], ["cuda:0"])
++
+ 
+ if __name__ == "__main__":
+     unittest.main()

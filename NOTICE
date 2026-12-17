@@ -1,0 +1,63 @@
+dsmlang
+Unofficial redistribution of SGLang (https://github.com/sgl-project/sglang),
+Copyright contributors to the SGLang project, licensed under the Apache
+License, Version 2.0 (see LICENSE).
+
+Not affiliated with, endorsed by, or sponsored by the SGLang project or by
+Qwen / Alibaba Cloud.
+
+This package is upstream's published wheel with the following modifications.
+Each edit of upstream code is marked in the source with a "dsmlang:" comment;
+the complete diff against upstream's wheel is in the SBOM
+(.dist-info/sboms/dsmlang.cdx.json, metadata.component.pedigree.patches).
+
+- Qwen4 support backported from SGLang's main branch: 16 upstream commits
+  (#55674, #55675, #55676, #56457, #53163, #51709, #51579, #44195, #52974,
+  #52230, #54948, #56455, #55604, #55647, #55683, #55562), some resolved by
+  hand onto this release, and one dsmlang fix-up commit. Each is in the SBOM
+  as a "backport" patch.
+- Pickle removed from inter-process messages: messages are always msgpack
+  (SGLANG_USE_PICKLE_IPC is refused at startup); pickled fields inside a
+  message are decoded by a restricted unpickler.
+  (sglang/srt/environ.py, sglang/srt/managers/io_struct.py,
+  sglang/srt/utils/msgpack_utils.py; added:
+  sglang/srt/utils/dsmlang_ipc_unpickler.py)
+- Start-up policy: --trust-remote-code only for a local Qwen4 checkpoint whose
+  Python files match the reviewed versions; disaggregation, gRPC, custom logit
+  processors, several tokenizer workers, tracing, the Rust server, ModelScope
+  and external model packages are refused; flashinfer never downloads
+  prebuilt kernels.
+  (sglang/srt/server_args.py; added: sglang/srt/dsmlang_policy.py)
+- Serialized (dill) custom logit processors removed.
+  (sglang/srt/sampling/custom_logit_processor.py)
+- Rust extensions _server, _grpc, _bench and _multimodal not shipped; the
+  extension loader only loads extensions bundled in the wheel and never
+  compiles one. (sglang/srt/rust_extensions/loader.py)
+- Audio endpoints (/v1/audio/transcriptions, /v1/realtime) removed.
+  (sglang/srt/entrypoints/http_server.py; deleted:
+  sglang/srt/entrypoints/openai/serving_transcription.py, audio_chunking.py,
+  streaming_asr.py, realtime/, transcription_adapters/)
+- Quantization reduced to FP8: the quantization registry and the
+  --quantization choices hold "fp8" alone; checkpoints other than BF16 or FP8
+  (quant_method "fp8"), other draft-model quantization and KV cache dtypes
+  other than auto / bf16 / fp8_e4m3 are refused at startup. Unused
+  quantization modules deleted.
+  (sglang/srt/layers/quantization/__init__.py,
+  sglang/srt/arg_groups/choices.py, sglang/srt/dsmlang_policy.py; deleted:
+  sglang/srt/layers/quantization/gguf.py, auto_round.py, bitsandbytes.py,
+  mlx.py, npu_mxfp4.py, npu_mxfp4_w4a4.py, petit.py, petit_utils.py,
+  quark_int4fp8_moe.py)
+- JSON through meteorjson instead of orjson (backport of upstream #57401).
+  (patch 0018; METADATA)
+- The InternVL config and the ModelScope loader removed.
+  (sglang/srt/hf_transformers/common.py; deleted: sglang/srt/configs/internvl.py)
+- Model implementations and multimodal processors other than Qwen4 and the
+  Qwen modules it builds on deleted. (sglang/srt/models/,
+  sglang/srt/multimodal/processors/, sglang/srt/multimodal/processors/qwen_vl.py)
+- Not shipped: sglang/multimodal_gen/, sglang/test/, sglang/benchmark/.
+- Distribution renamed to "dsmlang"; dependencies reduced, no extras, Pillow's
+  upper bound removed, cuda-toolkit (nvcc) added. (METADATA)
+
+The radix-tree extension (sglang/srt/mem_cache/rust_tree_core) is upstream's,
+unchanged; the Rust crates compiled into it and their licenses are listed in
+THIRD_PARTY_LICENSES and in the SBOM.

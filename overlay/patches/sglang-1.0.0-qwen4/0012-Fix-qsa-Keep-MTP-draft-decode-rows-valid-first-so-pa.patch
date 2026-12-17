@@ -1,0 +1,44 @@
+From ffee81ecb00534dcadf8ebfb2c3146fb4864ad9f Mon Sep 17 00:00:00 2001
+From: Liangsheng Yin <hnyls2002@gmail.com>
+Date: Tue, 8 Dec 2026 16:09:33 -0800
+Subject: [PATCH 12/17] [Fix] qsa: Keep MTP draft-decode rows valid-first so
+ packed decode attends the drafted tokens (#56455)
+
+(cherry picked from commit 3517ced116fac713df959bb0fc9e90fa7fc8b003)
+---
+ .../layers/attention/qwen_sparse_attn_backend.py | 16 ++++++++++++----
+ 1 file changed, 12 insertions(+), 4 deletions(-)
+
+diff --git a/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py b/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
+index dc70e102ac..5b3c72df0e 100644
+--- a/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
++++ b/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
+@@ -245,16 +245,24 @@ class QSAMTPSharedSparseIndices:
+         current_positions: torch.Tensor,
+         layer_id: int,
+     ) -> torch.Tensor:
+-        """Frozen selection plus a tail of positions drafted since the capture;
+-        tail slots past current_position hold -1, which downstream drops."""
++        """Frozen selection plus the positions drafted since the capture, up to
++        current_position; the rest of the row holds -1, which downstream drops."""
+         slot = self.layer_slots[int(layer_id)]
+         rows = req_pool_indices.to(torch.long)
+         out = self.indices[slot, rows]
++        frozen_width = out.shape[1] - self.tail_width
+         base = self.captured_len[slot, rows].to(torch.int64)
+         tail = base.unsqueeze(1) + self._tail_offsets.unsqueeze(0)
+         valid = tail <= current_positions.to(torch.int64).unsqueeze(1)
+-        out[:, out.shape[1] - self.tail_width :] = torch.where(valid, tail, -1).to(
+-            out.dtype
++        # The packed K/V gather needs each row's valid entries contiguous at the
++        # front, so the tail goes right after the frozen selection's valid entries
++        # (also contiguous at the front) instead of after its -1 padding.
++        frozen_count = (out[:, :frozen_width] >= 0).sum(dim=1, keepdim=True)
++        out[:, frozen_width:] = -1
++        out.scatter_(
++            1,
++            frozen_count + self._tail_offsets.unsqueeze(0),
++            torch.where(valid, tail, -1).to(out.dtype),
+         )
+         return out
+ 

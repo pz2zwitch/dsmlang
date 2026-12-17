@@ -1,0 +1,115 @@
+From 07507917258ed1fefff5267199259d7d14ff2f4d Mon Sep 17 00:00:00 2001
+From: "Yi (Vincent) Zhong" <207368749+vincentzed@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 21:17:59 -0500
+Subject: [PATCH 11/17] [Fix] qwen4_exp: Drop pending PLE prefetches when a
+ forward aborts (#54948)
+
+(cherry picked from commit b9903537f84872b1c65892920a3f5b49d962b3e9)
+---
+ python/sglang/srt/models/qwen4_exp.py | 85 ++++++++++++++++-----------
+ 1 file changed, 50 insertions(+), 35 deletions(-)
+
+diff --git a/python/sglang/srt/models/qwen4_exp.py b/python/sglang/srt/models/qwen4_exp.py
+index 2439a1d684..6ca7efd814 100644
+--- a/python/sglang/srt/models/qwen4_exp.py
++++ b/python/sglang/srt/models/qwen4_exp.py
+@@ -1523,6 +1523,13 @@ class Qwen4ExpPLELayer(nn.Module):
+         self._prefetch_state = None
+         return embeddings
+ 
++    def drop_prefetch(self) -> None:
++        if self._prefetch_state is not None:
++            torch.get_device_module().current_stream().wait_stream(
++                self._prefetch_stream
++            )
++            self._prefetch_state = None
++
+     def forward(
+         self,
+         hidden_states: torch.Tensor,
+@@ -2367,42 +2374,50 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
+                 ngram_eos_token_id=self.ple_ngram_eos_token_id,
+             )
+         aux_hidden_states = AuxHiddenStateList()
+-        normalized_input = None
+-        for i in range(self.start_layer, self.end_layer):
+-            layer = self.layers[i]
+-            if i + 1 < self.end_layer:
+-                next_ple = self.layers[i + 1].ple
+-                if next_ple is not None:
+-                    if breakable_ple:
+-                        _breakable_ple_prefetch(ple=next_ple, batch=ple_batch)
+-                    else:
+-                        next_ple.start_prefetch(
+-                            batch=ple_batch, forward_batch=forward_batch
+-                        )
+-            next_norm = None
+-            if i + 1 < self.end_layer:
+-                next_layer = self.layers[i + 1]
+-                if next_layer.ple is None:
+-                    next_norm = next_layer.attn_hyper_connection.hc_norm
+-            elif self.pp_group.is_last_rank:
+-                next_norm = self.hyper_connection_mixer.hc_norm
+-            with (
+-                get_global_expert_distribution_recorder().with_current_layer(i),
+-                layer.hc_norms(normalized_input, next_norm) as norms,
+-            ):
+-                hidden_states = layer(
+-                    positions=positions,
+-                    hidden_states=hidden_states,
+-                    forward_batch=forward_batch,
+-                    ple_batch=ple_batch,
+-                    captured_last_layer_outputs=(
+-                        aux_hidden_states
+-                        if getattr(layer, "_is_layer_to_capture", False)
+-                        else None
+-                    ),
+-                )
++        prepared_norm = None
++        try:
++            for i in range(self.start_layer, self.end_layer):
++                layer = self.layers[i]
++                if i + 1 < self.end_layer:
++                    next_ple = self.layers[i + 1].ple
++                    if next_ple is not None:
++                        if breakable_ple:
++                            _breakable_ple_prefetch(ple=next_ple, batch=ple_batch)
++                        else:
++                            next_ple.start_prefetch(
++                                batch=ple_batch, forward_batch=forward_batch
++                            )
++                next_norm = None
++                if i + 1 < self.end_layer:
++                    next_layer = self.layers[i + 1]
++                    if next_layer.ple is None:
++                        next_norm = next_layer.attn_hyper_connection.hc_norm
++                elif self.pp_group.is_last_rank:
++                    next_norm = self.hyper_connection_mixer.hc_norm
++                with (
++                    get_global_expert_distribution_recorder().with_current_layer(i),
++                    layer.hc_norms(prepared_norm, next_norm) as norms,
++                ):
++                    hidden_states = layer(
++                        positions=positions,
++                        hidden_states=hidden_states,
++                        forward_batch=forward_batch,
++                        ple_batch=ple_batch,
++                        captured_last_layer_outputs=(
++                            aux_hidden_states
++                            if getattr(layer, "_is_layer_to_capture", False)
++                            else None
++                        ),
++                    )
+ 
+-            normalized_input = norms.output
++                prepared_norm = norms.output
++        except Exception:
++            # Callers may catch a failed forward and reuse the model.
++            for i in range(self.start_layer, self.end_layer):
++                ple = self.layers[i].ple
++                if ple is not None:
++                    ple.drop_prefetch()
++            raise
+ 
+         if breakable_ple:
+             _breakable_commit_ple_batch(batch=ple_batch)

@@ -1,0 +1,96 @@
+From bb59c1715b343838e7237240eb338e6251483142 Mon Sep 17 00:00:00 2001
+From: YAMY <74099316+YAMY1234@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 17:06:49 -0800
+Subject: [PATCH 05/17] [Fix] qsa: Keep the sparse-attention scratch that CUDA
+ graphs were captured with alive after a larger eager batch (#53163)
+
+Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit b7df0693ff5c749d282b76d3a083f4d5036b0f66)
+---
+ .../attention/qwen_sparse_attn_backend.py     |  8 ++++++
+ .../kernels/ops/attention/qsa/test_qsa.py     | 25 +++++++++++++++++++
+ 2 files changed, 33 insertions(+)
+
+diff --git a/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py b/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
+index a39dd4a3c5..dc70e102ac 100644
+--- a/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
++++ b/python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
+@@ -326,6 +326,9 @@ class QwenSparseAttnBackend(AttentionBackend):
+             Tuple[int, int, torch.dtype, torch.device],
+             Tuple[torch.Tensor, torch.Tensor],
+         ] = {}
++        # Scratch handed to CUDA graph capture, by address: the graphs keep raw
++        # pointers to it after a larger eager batch replaces it in _fa2_scratch.
++        self._fa2_graph_scratch: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {}
+         self._graph_seq_lens = None
+         self._graph_token_to_batch = None
+         self._graph_cu_seqlens_q = None
+@@ -1870,6 +1873,7 @@ class QwenSparseAttnBackend(AttentionBackend):
+         head_dim: int,
+         dtype: torch.dtype,
+         device: torch.device,
++        in_graph: bool,
+     ) -> Tuple[torch.Tensor, torch.Tensor]:
+         key = (num_kv_heads, head_dim, dtype, device)
+         buffers = self._fa2_scratch.get(key)
+@@ -1882,6 +1886,8 @@ class QwenSparseAttnBackend(AttentionBackend):
+                 torch.zeros(shape, dtype=dtype, device=device),
+             )
+             self._fa2_scratch[key] = buffers
++        if in_graph:
++            self._fa2_graph_scratch[buffers[0].data_ptr()] = buffers
+         return buffers[0][:capacity], buffers[1][:capacity]
+ 
+     def _get_trtllm_sparse_tables(self, batch, pages_per_row, page, device):
+@@ -1946,6 +1952,7 @@ class QwenSparseAttnBackend(AttentionBackend):
+             k_buffer.shape[2],
+             packed_dtype,
+             k_buffer.device,
++            in_graph=metadata.is_cuda_graph,
+         )
+         if new_kv is not None:
+             k, v, loc, width = new_kv
+@@ -2130,6 +2137,7 @@ class QwenSparseAttnBackend(AttentionBackend):
+             k_buffer.shape[2],
+             q.dtype,
+             k_buffer.device,
++            in_graph=metadata.is_cuda_graph,
+         )
+         qwen_sparse_kv_extraction_compact_triton(
+             k_buffer,
+diff --git a/test/registered/kernels/ops/attention/qsa/test_qsa.py b/test/registered/kernels/ops/attention/qsa/test_qsa.py
+index caa51d5bee..9c9640e7b3 100644
+--- a/test/registered/kernels/ops/attention/qsa/test_qsa.py
++++ b/test/registered/kernels/ops/attention/qsa/test_qsa.py
+@@ -488,6 +488,31 @@ def test_qsa_cuda_graph_target_verify_ignores_capture_bucket_requests():
+     assert row_prefix_lengths.tolist() == [9, 9, 9, 9, 0, 0, 0, 0]
+ 
+ 
++@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
++def test_qsa_fa2_scratch_outlives_a_larger_eager_batch():
++    # A captured graph keeps writing the scratch it was captured with; a larger
++    # eager batch must not hand that memory back to the allocator.
++    backend = QwenSparseAttnBackend.__new__(QwenSparseAttnBackend)
++    backend._fa2_scratch = {}
++    backend._fa2_graph_scratch = {}
++    args = (8, 256, torch.bfloat16, torch.device("cuda"))  # 16 MiB per buffer
++    backend._get_fa2_scratch(4096, *args, in_graph=True)  # warmup before capture
++    graph = torch.cuda.CUDAGraph()
++    with torch.cuda.graph(graph):
++        packed_k, packed_v = backend._get_fa2_scratch(4096, *args, in_graph=True)
++        packed_k.fill_(1)
++        packed_v.fill_(1)
++    shape = packed_k.shape
++    del packed_k, packed_v
++    backend._get_fa2_scratch(8192, *args, in_graph=False)
++    # Default caching allocator: if the captured pair was freed, its two 16 MiB
++    # blocks are the only free ones of that size, so these two take them.
++    others = [torch.zeros(shape, dtype=torch.bfloat16, device="cuda") for _ in range(2)]
++    graph.replay()
++    torch.cuda.synchronize()
++    assert all(t.count_nonzero().item() == 0 for t in others)
++
++
+ def test_qsa_target_verify_rejects_branching_speculation():
+     backend = QwenSparseAttnBackend.__new__(QwenSparseAttnBackend)
+     backend.compress_ratio = 4

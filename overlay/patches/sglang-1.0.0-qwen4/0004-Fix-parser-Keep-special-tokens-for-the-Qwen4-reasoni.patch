@@ -1,0 +1,52 @@
+From c1e849ac484738577cfc95ec1cb272bd74c8b483 Mon Sep 17 00:00:00 2001
+From: Liangsheng Yin <hnyls2002@gmail.com>
+Date: Tue, 8 Dec 2026 16:09:06 -0800
+Subject: [PATCH 04/17] [Fix] parser: Keep special tokens for the Qwen4
+ reasoning parser so </think> is seen (#56457)
+
+(cherry picked from commit e6c0ebdd6e18d424fdd0267ed8fae4549280ce53)
+---
+ .../srt/entrypoints/openai/serving_chat.py       |  2 +-
+ .../unit/entrypoints/openai/test_serving_chat.py | 16 ++++++++++++++++
+ 2 files changed, 17 insertions(+), 1 deletion(-)
+
+diff --git a/python/sglang/srt/entrypoints/openai/serving_chat.py b/python/sglang/srt/entrypoints/openai/serving_chat.py
+index 13e7efb6d4..c08500ff5a 100644
+--- a/python/sglang/srt/entrypoints/openai/serving_chat.py
++++ b/python/sglang/srt/entrypoints/openai/serving_chat.py
+@@ -3450,7 +3450,7 @@ class OpenAIServingChat(OpenAIServingBase):
+             request.skip_special_tokens = False
+         elif self.reasoning_parser == "inkling":
+             request.skip_special_tokens = False
+-        elif self.reasoning_parser == "muse":
++        elif self.reasoning_parser in ("muse", "qwen4"):
+             request.skip_special_tokens = False
+ 
+     def supports_native_reasoning_history(self) -> bool:
+diff --git a/test/registered/unit/entrypoints/openai/test_serving_chat.py b/test/registered/unit/entrypoints/openai/test_serving_chat.py
+index 7d59f97550..4cf7521b80 100644
+--- a/test/registered/unit/entrypoints/openai/test_serving_chat.py
++++ b/test/registered/unit/entrypoints/openai/test_serving_chat.py
+@@ -1082,6 +1082,22 @@ class ServingChatTestCase(CustomTestCase):
+         self.assertFalse(adapted.sampling_params["spaces_between_special_tokens"])
+         self.tm.tokenizer.decode.assert_not_called()
+ 
++    def test_qwen4_reasoning_keeps_think_end_token(self):
++        # Qwen4's </think> is a special token: skipping special tokens would drop
++        # it, and the whole output would read as reasoning.
++        self.chat.reasoning_parser = "qwen4"
++        self.chat._reasoning_detector = ReasoningParser.DetectorMap["qwen4"]()
++        processed_messages = MessageProcessingResult(
++            "prompt", [], None, None, [], [], None
++        )
++
++        with patch.object(
++            self.chat, "_apply_conversation_template", return_value=processed_messages
++        ):
++            _, request = self.chat._convert_to_internal_request(self.basic_req)
++
++        self.assertFalse(request.skip_special_tokens)
++
+     def _use_delimited_response_template(
+         self,
+         reasoning_parser,

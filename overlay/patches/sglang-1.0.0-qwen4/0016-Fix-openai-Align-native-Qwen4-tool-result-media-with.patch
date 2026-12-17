@@ -1,0 +1,231 @@
+From 6f9653b9e8565d7e67bf3e16c3b2c473ec8d959e Mon Sep 17 00:00:00 2001
+From: Yiqi Yang <134501931+decajoin@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 23:06:58 +0800
+Subject: [PATCH 16/17] [Fix] openai: Align native Qwen4 tool-result media with
+ prompt order (#55562)
+
+Co-authored-by: Xinyuan Tong <115166877+JustinTong0323@users.noreply.github.com>
+Co-authored-by: Xinyuan Tong <xinyuantong.cs@gmail.com>
+(cherry picked from commit eb6e9b06eb63b77c6acf7c5cb750cecf227c8d19)
+---
+ .../srt/entrypoints/openai/serving_chat.py    | 18 +++++++++++----
+ .../multimodal/processors/base_processor.py   |  6 +++++
+ .../srt/multimodal/processors/qwen_vl.py      |  9 +++++---
+ .../multimodal/qwen_vl_media_processing.py    | 22 +++++++++++++++++++
+ .../token_space_mm_process/models/qwen_vl.py  |  4 ++++
+ .../serving_processor.py                      |  5 +++++
+ .../token_space_mm_process/serving_spec.py    |  4 ++++
+ .../openai/test_serving_deepseek_recipe.py    |  1 +
+ .../openai/test_serving_tokenize.py           |  1 +
+ .../unit/entrypoints/openai/utils.py          |  1 +
+ 10 files changed, 64 insertions(+), 7 deletions(-)
+
+diff --git a/python/sglang/srt/entrypoints/openai/serving_chat.py b/python/sglang/srt/entrypoints/openai/serving_chat.py
+index 1dd232d05c..0ac5829f68 100644
+--- a/python/sglang/srt/entrypoints/openai/serving_chat.py
++++ b/python/sglang/srt/entrypoints/openai/serving_chat.py
+@@ -2482,8 +2482,19 @@ class OpenAIServingChat(OpenAIServingBase):
+                     prompt_ids, assistant_prefix
+                 )
+         else:
+-            # The M3 template renders tool results by position, not by tool_call_id.
+-            if (
++            # dsmlang backport of #55562: a processor may restore native prompt order.
++            template_kwargs = request.chat_template_kwargs or {}
++            mm_processor = (
++                self.tokenizer_manager.mm_processor if is_multimodal else None
++            )
++            normalized = (
++                mm_processor.normalize_chat_messages(messages, template_kwargs)
++                if mm_processor is not None
++                else None
++            )
++            if normalized is not None:
++                messages = normalized
++            elif (
+                 self.template_manager.jinja_template_may_reorder_tool_results
+                 or self.is_minimax_m3
+             ):
+@@ -2523,8 +2534,7 @@ class OpenAIServingChat(OpenAIServingBase):
+             extra_template_kwargs = {}
+             if request.reasoning_effort is not None:
+                 extra_template_kwargs["reasoning_effort"] = request.reasoning_effort
+-            if request.chat_template_kwargs:
+-                extra_template_kwargs.update(request.chat_template_kwargs)
++            extra_template_kwargs.update(template_kwargs)
+ 
+             rc = self.template_manager.reasoning_config
+             if rc is not None and rc.effort_kwarg is not None:
+diff --git a/python/sglang/srt/multimodal/processors/base_processor.py b/python/sglang/srt/multimodal/processors/base_processor.py
+index c8906679e3..9a3665bb76 100644
+--- a/python/sglang/srt/multimodal/processors/base_processor.py
++++ b/python/sglang/srt/multimodal/processors/base_processor.py
+@@ -355,6 +355,12 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
+             # "precomputed_embeddings" - handled specially as it can be any modality
+         }
+ 
++    def normalize_chat_messages(
++        self, messages: list[dict[str, Any]], template_kwargs: dict[str, Any]
++    ) -> Optional[list[dict[str, Any]]]:
++        """Return messages in native prompt order, or None to defer to the template."""
++        return None
++
+     @property
+     def keep_mm_features_on_device(self) -> bool:
+         """Whether feature transport expects processor outputs to stay on GPU."""
+diff --git a/python/sglang/srt/multimodal/processors/qwen_vl.py b/python/sglang/srt/multimodal/processors/qwen_vl.py
+index 348c3ca9e6..a16b7a4bdb 100644
+--- a/python/sglang/srt/multimodal/processors/qwen_vl.py
++++ b/python/sglang/srt/multimodal/processors/qwen_vl.py
+@@ -46,6 +46,8 @@ from sglang.srt.multimodal.qwen_vl_media_processing import (
+     MAX_PIXELS,
+     MIN_PIXELS,
+     _get_processor_video_config,
++    is_qwen4_vl_processor,
++    normalize_qwen_chat_messages,
+     preprocess_video_sync,
+ )
+ from sglang.srt.multimodal.qwen_vl_media_processing import (
+@@ -257,9 +259,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
+         super().__init__(hf_config, server_args, _processor, *args, **kwargs)
+ 
+         # Qwen4VLProcessor expands the media placeholders of the ids it is given.
+-        self._hf_processor_takes_input_ids = (
+-            type(_processor).__name__ == "Qwen4VLProcessor"
+-        )
++        self._hf_processor_takes_input_ids = is_qwen4_vl_processor(_processor)
+         self.IM_START_TOKEN_ID = hf_config.vision_start_token_id
+         self.IM_END_TOKEN_ID = hf_config.vision_end_token_id
+         self.IM_TOKEN_ID = hf_config.image_token_id
+@@ -288,6 +288,9 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
+             audio_token_id=self.audio_token_id,
+         ).build(_processor)
+ 
++    def normalize_chat_messages(self, messages, template_kwargs):
++        return normalize_qwen_chat_messages(self._processor, messages, template_kwargs)
++
+     @property
+     def spatial_merge_size(self):
+         return self._spatial_merge_size
+diff --git a/python/sglang/srt/multimodal/qwen_vl_media_processing.py b/python/sglang/srt/multimodal/qwen_vl_media_processing.py
+index 6ad383480a..b9ca552580 100644
+--- a/python/sglang/srt/multimodal/qwen_vl_media_processing.py
++++ b/python/sglang/srt/multimodal/qwen_vl_media_processing.py
+@@ -44,6 +44,28 @@ QWEN_VIDEO_PREPROCESS_CONFIG_KEYS = frozenset(
+ )
+ 
+ 
++def is_qwen4_vl_processor(processor) -> bool:
++    return type(processor).__name__ == "Qwen4VLProcessor"
++
++
++def normalize_qwen_chat_messages(processor, messages, template_kwargs):
++    # Native Qwen4 renders results in tool call order. Jinja templates set their own order.
++    if (
++        not is_qwen4_vl_processor(processor)
++        or processor.tokenizer.chat_template is not None
++    ):
++        return None
++    try:
++        normalize = processor.normalize_messages
++    except AttributeError:
++        return None
++    if not callable(normalize):
++        return None
++    return normalize(
++        messages, preserve_thinking=template_kwargs.get("preserve_thinking", True)
++    )
++
++
+ def _get_processor_video_config(video_config, video_metadata):
+     if video_metadata and all(metadata is not None for metadata in video_metadata):
+         return {
+diff --git a/python/sglang/srt/multimodal/token_space_mm_process/models/qwen_vl.py b/python/sglang/srt/multimodal/token_space_mm_process/models/qwen_vl.py
+index c037e33eba..87c7c4d19b 100644
+--- a/python/sglang/srt/multimodal/token_space_mm_process/models/qwen_vl.py
++++ b/python/sglang/srt/multimodal/token_space_mm_process/models/qwen_vl.py
+@@ -16,6 +16,7 @@ from sglang.srt.multimodal.qwen_vl_media_processing import (
+     VIDEO_MAX_PIXELS,
+     VIDEO_MIN_PIXELS,
+     VIDEO_TOTAL_PIXELS,
++    normalize_qwen_chat_messages,
+     preprocess_qwen3_vl_video_sync,
+     preprocess_video_sync,
+     qwen3_vl_video_pixel_limits,
+@@ -61,6 +62,9 @@ class QwenTokenSpaceServingSpec(TokenSpaceServingSpec):
+             # Legacy Omni sits outside the Qwen tuning branch and keeps the default.
+             self.auto_mm_io_worker_num = TokenSpaceServingSpec.auto_mm_io_worker_num
+ 
++    def normalize_chat_messages(self, processor, messages, template_kwargs):
++        return normalize_qwen_chat_messages(processor, messages, template_kwargs)
++
+     def build_mm_tokens(self, processor):
+         # Serving-only: the trainer imports this module without the serving base.
+         from sglang.srt.multimodal.processors.base_processor import (
+diff --git a/python/sglang/srt/multimodal/token_space_mm_process/serving_processor.py b/python/sglang/srt/multimodal/token_space_mm_process/serving_processor.py
+index 1a171171da..795d20148a 100644
+--- a/python/sglang/srt/multimodal/token_space_mm_process/serving_processor.py
++++ b/python/sglang/srt/multimodal/token_space_mm_process/serving_processor.py
+@@ -130,6 +130,11 @@ class TokenSpaceSGLangProcessor:
+         self._image_device = self._serving_image_processor_device()
+         self._processor_fingerprint = None
+ 
++    def normalize_chat_messages(self, messages, template_kwargs):
++        return self._serving_spec.normalize_chat_messages(
++            self._core._processor, messages, template_kwargs
++        )
++
+     @property
+     def cudaipc_mmfeature_pool(self):
+         # PositionalEmbedsTransport looks this pool up by name.
+diff --git a/python/sglang/srt/multimodal/token_space_mm_process/serving_spec.py b/python/sglang/srt/multimodal/token_space_mm_process/serving_spec.py
+index aca50d9ed6..24faa5353d 100644
+--- a/python/sglang/srt/multimodal/token_space_mm_process/serving_spec.py
++++ b/python/sglang/srt/multimodal/token_space_mm_process/serving_spec.py
+@@ -23,6 +23,10 @@ class TokenSpaceServingSpec:
+     def __init__(self, hf_config):
+         self.hf_config = hf_config
+ 
++    def normalize_chat_messages(self, processor, messages, template_kwargs):
++        """Return native prompt order for media extraction, or defer to the template."""
++        return None
++
+     def build_mm_tokens(self, processor):
+         """The prompt's media markers that request validation reads, or None.
+ 
+diff --git a/test/registered/unit/entrypoints/openai/test_serving_deepseek_recipe.py b/test/registered/unit/entrypoints/openai/test_serving_deepseek_recipe.py
+index 50dbe96b96..4e3a1d44c7 100644
+--- a/test/registered/unit/entrypoints/openai/test_serving_deepseek_recipe.py
++++ b/test/registered/unit/entrypoints/openai/test_serving_deepseek_recipe.py
+@@ -42,6 +42,7 @@ def _serving(test, tokenizer, *, is_multimodal=False, **server_args):
+         served_model_name="dummy",
+         server_args=args,
+         tokenizer=tokenizer,
++        mm_processor=None,
+         model_config=SimpleNamespace(
+             is_multimodal=is_multimodal,
+             context_len=131072,
+diff --git a/test/registered/unit/entrypoints/openai/test_serving_tokenize.py b/test/registered/unit/entrypoints/openai/test_serving_tokenize.py
+index cb57bd4728..7a3b1f12d9 100644
+--- a/test/registered/unit/entrypoints/openai/test_serving_tokenize.py
++++ b/test/registered/unit/entrypoints/openai/test_serving_tokenize.py
+@@ -82,6 +82,7 @@ class TestTokenizeFormattingOptions(CustomTestCase):
+         publish(ServerArgs(model_path="dummy"), role="tokenizer")
+         tm = Mock()
+         tm.tokenizer, tm.processor = _tokenizer(), None
++        tm.mm_processor = None
+         tm.model_config = Mock(is_multimodal=multimodal, context_len=4096)
+         tm.model_config.get_default_sampling_params.return_value = {}
+         tm.model_config.hf_config = Mock(architectures=["LlamaForCausalLM"])
+diff --git a/test/registered/unit/entrypoints/openai/utils.py b/test/registered/unit/entrypoints/openai/utils.py
+index 23936db7a4..82d7e480ca 100644
+--- a/test/registered/unit/entrypoints/openai/utils.py
++++ b/test/registered/unit/entrypoints/openai/utils.py
+@@ -46,6 +46,7 @@ class MockTokenizerManager:
+     SERVED_MODEL_NAME = "x"
+ 
+     def __init__(self, *, is_multimodal: bool = False):
++        self.mm_processor = None
+         self.model_config = Mock(is_multimodal=is_multimodal, context_len=4096)
+         self.model_config.get_default_sampling_params.return_value = {}
+         self.model_config.hf_config = Mock(

@@ -1,0 +1,599 @@
+From 2cbdf301a6c75b2c99a62bac4ae16b361cb78bdc Mon Sep 17 00:00:00 2001
+From: bp <bp@local>
+Date: Wed, 16 Dec 2026 09:34:29 +0800
+Subject: [PATCH 17/17] dsmlang: Fix up the #55683 / #55562 backport on v1.0.0
+
+- serving_responses: adopt #55683's stream-owner wrapper and stream-finish
+  parsing so streamed responses are stored and incomplete tool calls are
+  reported (the conflicted blocks had kept v1.0.0's code).
+- serving_chat: look up tokenizer_manager.mm_processor with getattr.
+- tests: move test_qwen4_thinking_and_error_store into OutputItemsTestCase
+  (dropping its _store_history check, which needs a Responses-store refactor
+  not in v1.0.0), port the Qwen4 tests from the conflicted test files, and
+  let a stream-test stub accept the new parse_stream_segments kwargs.
+---
+ .../srt/entrypoints/openai/serving_chat.py    |   4 +-
+ .../entrypoints/openai/serving_responses.py   | 104 ++++++-----
+ .../entrypoints/openai/test_serving_chat.py   | 164 ++++++++++++++++++
+ .../openai/test_serving_responses.py          |  69 ++++----
+ .../openai/test_serving_responses_stream.py   |   2 +-
+ .../multimodal/test_qwen_tokenized_media.py   |  24 +++
+ .../unit/parser/test_template_manager.py      | 104 +++++++++++
+ 7 files changed, 388 insertions(+), 83 deletions(-)
+
+diff --git a/python/sglang/srt/entrypoints/openai/serving_chat.py b/python/sglang/srt/entrypoints/openai/serving_chat.py
+index 0ac5829f68..fc6734e9f3 100644
+--- a/python/sglang/srt/entrypoints/openai/serving_chat.py
++++ b/python/sglang/srt/entrypoints/openai/serving_chat.py
+@@ -2485,7 +2485,9 @@ class OpenAIServingChat(OpenAIServingBase):
+             # dsmlang backport of #55562: a processor may restore native prompt order.
+             template_kwargs = request.chat_template_kwargs or {}
+             mm_processor = (
+-                self.tokenizer_manager.mm_processor if is_multimodal else None
++                getattr(self.tokenizer_manager, "mm_processor", None)
++                if is_multimodal
++                else None
+             )
+             normalized = (
+                 mm_processor.normalize_chat_messages(messages, template_kwargs)
+diff --git a/python/sglang/srt/entrypoints/openai/serving_responses.py b/python/sglang/srt/entrypoints/openai/serving_responses.py
+index 4fb472cc28..e9a4d2d139 100644
+--- a/python/sglang/srt/entrypoints/openai/serving_responses.py
++++ b/python/sglang/srt/entrypoints/openai/serving_responses.py
+@@ -2260,47 +2260,63 @@ class OpenAIServingResponses(OpenAIServingChat):
+             bool(self._response_tools_to_chat_tools(request))
+             and request.effective_tool_choice() != "none"
+         )
+-        async for event in self._responses_stream_generator_non_harmony(
+-            request,
+-            sampling_params,
+-            result_generator,
+-            model_name,
+-            tokenizer,
+-            request_metadata,
+-            created_time,
+-            require_reasoning=require_reasoning,
+-            tool_adapter=tool_adapter,
+-        ):
+-            if not event:
+-                continue
+-            if not can_call_tools:
+-                yield event
+-                continue
+-            payload = orjson.loads(event.split("data: ", 1)[1])
+-            event_type = payload["type"]
+-            item_type = payload.get("item", {}).get("type")
+-            opens_item = event_type == "response.output_item.added"
+-            if pending or (opens_item and item_type == "message"):
+-                pending.append(payload)
+-                tool_follows = opens_item and item_type in (
+-                    "function_call",
+-                    "custom_tool_call",
+-                    "shell_call",
+-                )
+-                terminal = event_type in (
+-                    "response.completed",
+-                    "response.incomplete",
+-                    "response.failed",
+-                )
+-                if tool_follows or terminal:
+-                    phase = "commentary" if tool_follows else "final_answer"
+-                    for buffered in pending:
+-                        if buffered.get("item", {}).get("type") == "message":
+-                            buffered["item"]["phase"] = phase
+-                        yield f"event: {buffered['type']}\ndata: {orjson.dumps(buffered).decode()}\n\n"
+-                    pending.clear()
+-            else:
+-                yield event
++        response_id = request.request_id
++        stream_owner: object | None = None
++        if self.enable_response_store and request.store:
++            async with self.response_store_lock:
++                if not self._is_response_id_active(response_id):
++                    stream_owner = object()
++                    self._active_stream_owners[response_id] = stream_owner
++        try:
++            async for event in self._responses_stream_generator_non_harmony(
++                request,
++                sampling_params,
++                result_generator,
++                model_name,
++                tokenizer,
++                request_metadata,
++                created_time,
++                require_reasoning=require_reasoning,
++                tool_adapter=tool_adapter,
++                stream_owner=stream_owner,
++            ):
++                if not event:
++                    continue
++                if not can_call_tools:
++                    yield event
++                    continue
++                payload = orjson.loads(event.split("data: ", 1)[1])
++                event_type = payload["type"]
++                item_type = payload.get("item", {}).get("type")
++                opens_item = event_type == "response.output_item.added"
++                if pending or (opens_item and item_type == "message"):
++                    pending.append(payload)
++                    tool_follows = opens_item and item_type in (
++                        "function_call",
++                        "custom_tool_call",
++                        "shell_call",
++                        "tool_search_call",
++                    )
++                    terminal = event_type in (
++                        "response.completed",
++                        "response.incomplete",
++                        "response.failed",
++                    )
++                    if tool_follows or terminal:
++                        phase = "commentary" if tool_follows else "final_answer"
++                        for buffered in pending:
++                            if buffered.get("item", {}).get("type") == "message":
++                                buffered["item"]["phase"] = phase
++                            yield f"event: {buffered['type']}\ndata: {orjson.dumps(buffered).decode()}\n\n"
++                        pending.clear()
++                else:
++                    yield event
++        finally:
++            if (
++                stream_owner is not None
++                and self._active_stream_owners.get(response_id) is stream_owner
++            ):
++                del self._active_stream_owners[response_id]
+ 
+     async def _responses_stream_generator_non_harmony(
+         self,
+@@ -2874,9 +2890,9 @@ class OpenAIServingResponses(OpenAIServingChat):
+                 elif tool_parser is not None and not self._answer_started(
+                     reasoning_parser_obj
+                 ):
+-                    segments = tool_parser.parse_stream_segments(delta)
+-                    if flush:
+-                        segments.append(tool_parser.parse_stream_end())
++                    segments = tool_parser.parse_stream_segments(
++                        delta, finished=flush, finish_reason=finish_reason
++                    )
+                 else:
+                     segments = [(delta, [])]
+                 if inline_prefix and inline_think_splitter is None:
+diff --git a/test/registered/unit/entrypoints/openai/test_serving_chat.py b/test/registered/unit/entrypoints/openai/test_serving_chat.py
+index 4cf7521b80..03f4f9f844 100644
+--- a/test/registered/unit/entrypoints/openai/test_serving_chat.py
++++ b/test/registered/unit/entrypoints/openai/test_serving_chat.py
+@@ -71,6 +71,7 @@ from sglang.srt.parser.response_template import (
+     ResponseTemplateToolDetector,
+ )
+ from sglang.srt.parser.template_detection import ReasoningToggleConfig
++from sglang.srt.parser.template_manager import TemplateManager
+ from sglang.srt.runtime_context import get_context, publish, reset_context
+ from sglang.srt.sampling.sampling_params import (
+     REQUEST_REASONING_END_TOKEN_IDS_KEY,
+@@ -6214,6 +6215,169 @@ class ServingChatTestCase(CustomTestCase):
+             result = self.chat._apply_conversation_template(req, is_multimodal=False)
+         self.assertEqual(result.prompt, "BASE_PROMPT")
+ 
++    def test_qwen4_serving_contracts(self):
++        sa = ServerArgs(model_path="dummy", trust_request_chat_template=True)
++        sa.default_chat_template_kwargs = {"reasoning_effort": "low"}
++        reset_context(), publish(sa, role="tokenizer")
++        tm, tpl, act = self.tm, self.template_manager, Mock(return_value=[1, 3])
++        tm.server_args.tool_call_parser = tm.server_args.reasoning_parser = "qwen4"
++        tids = {"<|im_start|>": 1, "<|im_end|>": 2, "<think>": 3, "</think>": 4}
++        ns = {"chat_template": None, "bos_token_id": None, "apply_chat_template": act}
++        ns["convert_tokens_to_ids"] = lambda _, t: tids.get(t)
++        tm.tokenizer, tpl.chat_template_name = type("Qwen4Tokenizer", (), ns)(), None
++        chat, msg = OpenAIServingChat(tm, tpl), [{"role": "user", "content": "hi"}]
++        nat, tpl.chat_template_name = chat.supports_native_reasoning_history(), "chatml"
++        named, tpl.chat_template_name = chat.supports_native_reasoning_history(), None
++        for b in (True, False):
++            kw = {"enable_thinking": b, "reasoning_effort": "off" if b else "high"}
++            r = ChatCompletionRequest(model="m", messages=msg, chat_template_kwargs=kw)
++            self.assertRaises(ValueError, chat._convert_to_internal_request, r)
++        p = {"model": "m", "messages": msg, "reasoning_effort": "none"}
++        p["chat_template_kwargs"] = {"enable_thinking": True}
++        chat._convert_to_internal_request(ChatCompletionRequest.model_validate(p))
++        p["chat_template_kwargs"] = {"chat_template": "x"}
++        err = chat._validate_request(ChatCompletionRequest.model_validate(p))
++        ts = [Tool(type="function", function=Function(name="f", parameters={}))]
++        cut = "<tool_call>\n<function=f>\n<parameter=a>\nx"
++        q, call = cut + "</think>ok", cut + "\n</parameter>\n</function>\n</tool_call>"
++        out, c = [], [1, 3, 4]
++        cs = ((q, 2, [1, 3], None), (call, 2, c, None))
++        for t, mid, pids, st in (*cs, (cut, 9, c, [9]), (cut, 2, c, [9])):
++            rq = ChatCompletionRequest(model="m", messages=msg, tools=ts)
++            rq.separate_reasoning, rq.input_ids, rq.stop_token_ids = False, pids, st
++            m = {"id": "r", "prompt_tokens": 1, "completion_tokens": 1}
++            m.update(finish_reason={"type": "stop", "matched": mid}, weight_version="0")
++            out.append(chat._build_chat_response(rq, [{"text": t, "meta_info": m}], 0))
++        mm = MessageProcessingResult("", [1], ["x"], None, None, [], [])
++        got = (nat, named, act.call_args.kwargs["reasoning_effort"], "Qwen4" in err)
++        got += (out[0].choices[0].message.content, out[1].choices[0].finish_reason)
++        got += (out[2].choices[0].finish_reason, out[3].status_code)
++        self.assertEqual(chat._engine_prompt(mm, True), ("input_ids", [1]))
++        self.assertEqual(got, (True, False, "low", True, q, "tool_calls", "stop", 500))
++
++    def test_qwen4_tool_media_follows_prompt_order_across_turns(self):
++        """Native Qwen4 renders in call order even when results arrive reversed."""
++
++        def normalize(messages, *, preserve_thinking):
++            return [messages[i] for i in (0, 2, 1, 3, 5, 4)]
++
++        normalizer = Mock(side_effect=normalize)
++        chat = self._qwen4_media_chat(normalizer)
++        first = self._tool_round(["a", "b"], ["b", "a"])
++        second = self._tool_round(["b", "a"], ["a", "b"], "video_url")
++        for tool in first[1:] + second[1:]:
++            label = tool["tool_call_id"]
++            tool["content"].insert(0, {"type": "text", "text": label})
++        for tool in first[1:]:
++            tool["content"].append(
++                {"type": "audio_url", "audio_url": {"url": tool["tool_call_id"]}}
++            )
++        first[2]["content"].append({"type": "image_url", "image_url": {"url": "a2"}})
++        for preserve in (True, False):
++            with self.subTest(preserve=preserve):
++                request = ChatCompletionRequest(
++                    model="x",
++                    messages=first + second,
++                    chat_template_kwargs={"preserve_thinking": preserve},
++                )
++                original = request.model_dump()
++                result = chat._apply_jinja_template(request, None, is_multimodal=True)
++
++                self.assertEqual(
++                    normalizer.call_args.kwargs,
++                    request.chat_template_kwargs,
++                )
++                self.assertEqual(
++                    result.prompt,
++                    "a<image><audio><image>b<image><audio>b<video>a<video>",
++                )
++                self.assertEqual(
++                    [image.url for image in result.image_data], ["a", "a2", "b"]
++                )
++                self.assertEqual(result.audio_data, ["a", "b"])
++                self.assertEqual(result.video_data, ["b", "a"])
++                self.assertEqual(request.model_dump(), original)
++
++    def test_qwen4_without_processor_normalizer(self):
++        request = ChatCompletionRequest(
++            model="x", messages=self._tool_round(["a"], ["a"])
++        )
++        chat = self._qwen4_media_chat(None)
++        result = chat._apply_jinja_template(request, None, is_multimodal=True)
++        self.assertEqual(result.prompt, "<image>")
++        self.assertEqual(result.image_data[0].url, "a")
++
++    def test_qwen4_compat_jinja_uses_detected_tool_order(self):
++        self.tm.server_args.reasoning_parser = "qwen4"
++        self.tm.model_config.hf_config.model_type = "qwen4_moe"
++        normalizer = Mock()
++        self._install_qwen4_processor(normalizer)
++        tokenizer = self.tm.tokenizer
++        tokenizer.get_vocab.return_value = {}
++        tokenizer.encode.side_effect = lambda text: list(text.encode())
++        tokenizer.decode.side_effect = lambda ids: bytes(ids).decode()
++
++        def render(messages, *, tokenize, **kwargs):
++            prompt = _compile_jinja_template(tokenizer.chat_template).render(
++                messages=messages
++            )
++            return tokenizer.encode(prompt) if tokenize else prompt
++
++        tokenizer.apply_chat_template.side_effect = render
++        messages = self._tool_round(["a", "b"], ["b", "a"])
++        for tool in messages[1:]:
++            tool["content"].insert(0, {"type": "text", "text": tool["tool_call_id"]})
++        request = ChatCompletionRequest(model="x", messages=messages)
++        for field, order in (("m.content[0].text", "ba"), ("m.tool_call_id", "ab")):
++            with self.subTest(field=field):
++                tokenizer.chat_template = (
++                    "{% for m in messages if m.role == 'tool' %}"
++                    "{{ " + field + " }}<image>{% endfor %}"
++                )
++                template = TemplateManager()
++                template.load_chat_template(self.tm, None, "dummy")
++                chat = OpenAIServingChat(self.tm, template)
++                result = chat._apply_jinja_template(request, None, is_multimodal=True)
++                self.assertEqual(result.prompt, "".join(c + "<image>" for c in order))
++                self.assertEqual(
++                    [image.url for image in result.image_data], list(order)
++                )
++                normalizer.assert_not_called()
++
++    def _install_qwen4_processor(self, normalize):
++        from sglang.srt.multimodal.processors.qwen_vl import QwenVLImageProcessor
++
++        class Qwen4VLProcessor:
++            chat_template = None
++
++        processor = Qwen4VLProcessor()
++        processor.tokenizer = self.tm.tokenizer
++        if normalize is not None:
++            processor.normalize_messages = normalize
++        self.tm.processor = processor
++        self.tm.mm_processor = QwenVLImageProcessor.__new__(QwenVLImageProcessor)
++        self.tm.mm_processor._processor = processor
++
++    def _qwen4_media_chat(self, normalize):
++        # Render in call order independently of the processor's normalization.
++        render = self._render_tool_results_in_call_order
++
++        class Qwen4Tokenizer:
++            chat_template = None
++
++            def apply_chat_template(self, messages, **kwargs):
++                return list(render(messages).encode())
++
++            def decode(self, ids):
++                return bytes(ids).decode()
++
++        self.tm.tokenizer = Qwen4Tokenizer()
++        self._install_qwen4_processor(normalize)
++        self.tm.model_config.hf_config.model_type = "qwen4_exp"
++        template = TemplateManager()
++        template.load_chat_template(self.tm, None, "dummy")
++        return OpenAIServingChat(self.tm, template)
++
+ 
+ class TestProcessToolCallsWithRequiredToolChoice(unittest.TestCase):
+     """Test _process_tool_calls with tool_choice='required' uses model-specific parser."""
+diff --git a/test/registered/unit/entrypoints/openai/test_serving_responses.py b/test/registered/unit/entrypoints/openai/test_serving_responses.py
+index 3396fb365b..5dae50acbe 100644
+--- a/test/registered/unit/entrypoints/openai/test_serving_responses.py
++++ b/test/registered/unit/entrypoints/openai/test_serving_responses.py
+@@ -1349,6 +1349,38 @@ class OutputItemsTestCase(CustomTestCase):
+             ],
+         )
+ 
++    def test_qwen4_thinking_and_error_store(self):
++        srv, act = self.serving, Mock(return_value="p")
++        srv.uses_qwen4_thinking_kwargs = srv.enable_response_store = True
++        srv.tool_call_parser, srv.template_manager.chat_template_name = "qwen4", None
++        srv.default_chat_template_kwargs = {"reasoning_effort": "low"}
++        tok = Mock(chat_template="t", apply_chat_template=act)
++        tok.encode, srv.tokenizer_manager.tokenizer = (lambda *_, **__: [1]), tok
++        r = ResponsesRequest(model="m", input="hi", reasoning={"summary": "auto"})
++        asyncio.run(srv._make_request(r, None, tok))
++        eff = act.call_args.kwargs["reasoning_effort"]
++        srv.uses_qwen4_thinking_kwargs, srv.default_chat_template_kwargs = False, {}
++        asyncio.run(srv._make_request(r, None, tok))
++        req, ls = self._function_tool_request(), srv.response_store
++        req.stream, req.store, rid = True, True, req.request_id
++        c = engine_chunk("<tool_call>\n<function=get_weather>\n<parameter=c>", finish=1)
++        evs = event_payloads(StreamFixture(srv, req).run([c]))
++        err = (evs[-1]["response"]["error"]["code"], ls[rid].status)
++        lv = ResponsesResponse.from_request(req, {}, "m", 1, [], "in_progress", None)
++        ls[rid] = lv
++        StreamFixture(srv, req).run([c])
++        # dsmlang backport: the _store_history replay check needs an upstream
++        # Responses-store refactor that is not in v1.0.0, so it is left out.
++        q = "<tool_call>\n<function=get_weather>\n<parameter=c>P</parameter></think>OK"
++        req._inline_reasoning_open = True
++        ns = srv._make_response_output_items(req, q, tok, require_reasoning=False)[0]
++        ch = [engine_chunk(q[:-6]), engine_chunk(q, finish=True)]
++        st = event_payloads(StreamFixture(srv, req).run(ch))[-1]["response"]
++        t1, t2 = ns.content[0].text, st["output"][0]["content"][0]["text"]
++        got = (eff, act.call_args.kwargs["enable_thinking"], *err, ls[rid], t1, t2)
++        self.assertEqual(got, ("low", True, "incomplete_tool_call", "failed", lv, q, q))
++
++
+     def test_function_tool_call_extracted_via_parser(self):
+         serving = self.serving
+         fake_call = ToolCallItem(
+@@ -2054,43 +2086,6 @@ class StreamingLogprobsRejectionTestCase(CustomTestCase):
+         body = orjson.loads(result.body)
+         self.assertIn("streaming mode", body["error"]["message"])
+ 
+-    def test_qwen4_thinking_and_error_store(self):
+-        srv, act = self.serving, Mock(return_value="p")
+-        srv.uses_qwen4_thinking_kwargs = srv.enable_response_store = True
+-        srv.tool_call_parser, srv.template_manager.chat_template_name = "qwen4", None
+-        srv.default_chat_template_kwargs = {"reasoning_effort": "low"}
+-        tok = Mock(chat_template="t", apply_chat_template=act)
+-        tok.encode, srv.tokenizer_manager.tokenizer = (lambda *_, **__: [1]), tok
+-        r = ResponsesRequest(model="m", input="hi", reasoning={"summary": "auto"})
+-        asyncio.run(srv._make_request(r, None, tok))
+-        eff = act.call_args.kwargs["reasoning_effort"]
+-        srv.uses_qwen4_thinking_kwargs, srv.default_chat_template_kwargs = False, {}
+-        asyncio.run(srv._make_request(r, None, tok))
+-        req, ls = self._function_tool_request(), srv.response_store
+-        req.stream, req.store, rid = True, True, req.request_id
+-        c = engine_chunk("<tool_call>\n<function=get_weather>\n<parameter=c>", finish=1)
+-        evs = event_payloads(StreamFixture(srv, req).run([c]))
+-        err = (evs[-1]["response"]["error"]["code"], ls[rid].status)
+-        lv = ResponsesResponse.from_request(req, {}, "m", 1, [], "in_progress", None)
+-        ls[rid] = lv
+-        StreamFixture(srv, req).run([c])
+-        for inp, out in (("first", "A"), ("second", "B")):
+-            rr = ResponsesRequest(request_id="rep", model="m", input=inp, stream=True)
+-            srv._store_history(rr, [])
+-            StreamFixture(srv, rr).run([engine_chunk(out, finish=True)])
+-        fup = ResponsesRequest(model="m", previous_response_id="rep", input="next")
+-        h = [m["content"] for m in srv._construct_input_messages(fup)]
+-        q = "<tool_call>\n<function=get_weather>\n<parameter=c>P</parameter></think>OK"
+-        req._inline_reasoning_open = True
+-        ns = srv._make_response_output_items(req, q, tok, require_reasoning=False)[0]
+-        ch = [engine_chunk(q[:-6]), engine_chunk(q, finish=True)]
+-        st = event_payloads(StreamFixture(srv, req).run(ch))[-1]["response"]
+-        t1, t2 = ns.content[0].text, st["output"][0]["content"][0]["text"]
+-        got = (eff, act.call_args.kwargs["enable_thinking"], *err, ls[rid], t1, t2)
+-        self.assertEqual(got, ("low", True, "incomplete_tool_call", "failed", lv, q, q))
+-        self.assertEqual(h, ["second", [{"type": "text", "text": "B"}], "next"])
+-
+-
+ STORE_DISABLED_MESSAGE = (
+     "Response store is disabled. Stateful Responses require "
+     "--enable-response-store on a standalone server; response storage "
+diff --git a/test/registered/unit/entrypoints/openai/test_serving_responses_stream.py b/test/registered/unit/entrypoints/openai/test_serving_responses_stream.py
+index b4f7ee862e..083d4f6c6c 100644
+--- a/test/registered/unit/entrypoints/openai/test_serving_responses_stream.py
++++ b/test/registered/unit/entrypoints/openai/test_serving_responses_stream.py
+@@ -743,7 +743,7 @@ class NonHarmonyStreamTestCase(CustomTestCase):
+ 
+         script_iter = iter(scripted)
+ 
+-        def fake_parse_stream_segments(delta):
++        def fake_parse_stream_segments(delta, **_kwargs):  # dsmlang: #55683 adds finished=/finish_reason=
+             sp = next(script_iter)
+             return [(sp.normal_text, sp.calls)]
+ 
+diff --git a/test/registered/unit/multimodal/test_qwen_tokenized_media.py b/test/registered/unit/multimodal/test_qwen_tokenized_media.py
+index 300055bb46..60f9915225 100644
+--- a/test/registered/unit/multimodal/test_qwen_tokenized_media.py
++++ b/test/registered/unit/multimodal/test_qwen_tokenized_media.py
+@@ -1435,6 +1435,30 @@ class TestQwenTokenizedMedia(CustomTestCase):
+                 second["feature_attention_mask"].untyped_storage().data_ptr(),
+             )
+ 
++    def test_qwen4_processor_receives_input_ids(self):
++        seen, b = [], _make_hf_processor(Qwen3VLProcessor, 16)._processor
++        b.tokenizer.add_tokens(["<|im_", "end|>"])
++        t = b.tokenizer.convert_tokens_to_ids(["<|im_", "end|>"])
++        ids = [*t, START, IMAGE, END]
++
++        def _call(slf, *a, input_ids=None, **kw):
++            seen.append(list(input_ids))
++            out = Qwen3VLProcessor.__call__(slf, *a, **kw)
++            n = int(out["image_grid_thw"].prod()) // 4
++            exp = expand_token_placeholders(list(input_ids), {IMAGE: [[IMAGE] * n]})
++            return {**out, "input_ids": torch.tensor([exp], dtype=torch.long)}
++
++        b.__class__ = type("Qwen4VLProcessor", (Qwen3VLProcessor,), {"__call__": _call})
++        cfg, sa = _qwen3_vl_config(), ServerArgs(model_path="dummy")
++        cfg.model_type, sa.mm_process_config = "qwen4_exp", {}
++        reset_context(), publish(sa, role="test")
++        proc = QwenVLImageProcessor(cfg, sa, b, None)
++        self.addCleanup(lambda: (proc.shutdown(), reset_context()))
++        img = [Image.new("RGB", (64, 64))]
++        r = asyncio.run(proc.process_mm_data_async(img, ids, GenerateReqInput()))
++        got = (seen, r.input_ids[:3], EOS in r.input_ids, r.mm_items[0].offsets[0][0])
++        self.assertEqual(got, ([ids], ids[:3], False, 3))
++
+ 
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/test/registered/unit/parser/test_template_manager.py b/test/registered/unit/parser/test_template_manager.py
+index ab4e6fa354..8858843b7b 100644
+--- a/test/registered/unit/parser/test_template_manager.py
++++ b/test/registered/unit/parser/test_template_manager.py
+@@ -22,6 +22,44 @@ from sglang.test.test_utils import CustomTestCase
+ register_cpu_ci(est_time=2.0, suite="base-a-test-cpu")
+ 
+ 
++# The lines of Qwen4-35B-A3B's tokenizer-compat/chat_template.jinja that set it
++# apart: the effort system line, its thinking kwargs, and the XML tool-call form.
++_QWEN4_COMPAT_TEMPLATE = (
++    "{%- set enable_thinking = enable_thinking | default(none) -%}\n"
++    "{%- set reasoning_effort = reasoning_effort | default(none) -%}\n"
++    "{%- if enable_thinking is none -%}\n"
++    "    {%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}\n"
++    "{%- elif enable_thinking -%}\n"
++    "    {%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}\n"
++    "{%- else -%}\n"
++    "    {%- set effort = 'off' -%}\n"
++    "{%- endif -%}\n"
++    "{%- set preserve_thinking = preserve_thinking | default(true) -%}\n"
++    "{{- '<|im_start|>system\\n' + 'Reasoning effort is set to ' + effort + '.' -}}\n"
++    "{{- '<tool_call>\\n<function={function-name}>\\n<parameter={parameter-name}>\\n"
++    "{parameter-value}\\n</parameter>\\n</function>\\n</tool_call>' -}}\n"
++    "{{- '<think>' + reasoning + '</think>' + content -}}\n"
++    "{%- if add_generation_prompt -%}\n"
++    "    {{- '<|im_start|>assistant\\n' -}}{{- '<think>' -}}\n"
++    "    {%- if effort == 'off' -%}{{- '</think>' -}}{%- endif -%}\n"
++    "{%- endif -%}\n"
++)
++# Neighbours sharing its tool-call form or its think tags.
++_QWEN3_CODER_TEMPLATE = (
++    "{{- '<tool_call>\\n<function=' + tool_call.name + '>\\n' }}"
++    "{{- '<parameter=' + args_name + '>\\n' }}{{- '</parameter>\\n' }}"
++)
++_QWEN35_TEMPLATE = (
++    "{%- if enable_thinking is defined and enable_thinking is false %}"
++    "{{- '<think>\\n\\n</think>\\n\\n' }}{%- endif %}\n"
++    "{%- set preserve_thinking = preserve_thinking | default(false) %}\n"
++    + _QWEN3_CODER_TEMPLATE
++)
++_DEEPSEEK_R1_TEMPLATE = (
++    "{{'<｜Assistant｜><think>\\n'}}{{ content.split('</think>')[-1] }}"
++)
++
++
+ class _DummyTokenizer:
+     def __init__(self, vocab, chat_template=None):
+         self._vocab = vocab
+@@ -1461,6 +1499,72 @@ class TestResolveAutoParsers(CustomTestCase):
+         self.assertEqual(_declared(args, "reasoning_parser"), "deepseek-v3")
+         self.assertEqual(_declared(args, "tool_call_parser"), "deepseekv32")
+ 
++    def test_qwen4_compat_template_resolves_qwen4_parsers(self):
++        """The checkpoint's Jinja template shares Qwen3-Coder's tool-call form
++        and DeepSeek-R1's think tags; it must resolve to neither, and thinking
++        must stay a per-request toggle rather than always on."""
++        force, config = detect_reasoning_pattern(_QWEN4_COMPAT_TEMPLATE)
++        self.assertFalse(force)
++        self.assertEqual(
++            config,
++            ReasoningToggleConfig(toggle_param="enable_thinking", default_enabled=True),
++        )
++
++        cases = (
++            (_QWEN4_COMPAT_TEMPLATE, "qwen4", "qwen4"),
++            (_QWEN3_CODER_TEMPLATE, None, "qwen3_coder"),
++            (_QWEN35_TEMPLATE, "qwen3", "qwen3_coder"),
++            (self.qwen3_template, "qwen3", "qwen"),
++            (_DEEPSEEK_R1_TEMPLATE, "deepseek-r1", None),
++        )
++        for template, reasoning, tool_call in cases:
++            with self.subTest(reasoning=reasoning, tool_call=tool_call):
++                args = self._make_server_args(
++                    reasoning_parser="auto", tool_call_parser="auto"
++                )
++                tokenizer = _DummyTokenizer([], chat_template=template)
++                config = SimpleNamespace(architectures=None, model_type="")
++                with _patch_hf_transformers(
++                    Mock(return_value=tokenizer), Mock(return_value=config)
++                ):
++                    resolve_auto_parsers(args)
++                self.assertEqual(_declared(args, "reasoning_parser"), reasoning)
++                self.assertEqual(_declared(args, "tool_call_parser"), tool_call)
++
++    def test_qwen4_checkpoints_use_qwen4_parsers(self):
++        cases = (
++            SimpleNamespace(architectures=None, model_type="qwen4_moe"),
++            SimpleNamespace(
++                architectures=["Qwen4ExpForConditionalGeneration"],
++                model_type="qwen4_exp",
++                text_config=SimpleNamespace(source_model_type="qwen4"),
++            ),
++        )
++        for config in cases:
++            with self.subTest(model_type=config.model_type):
++                args = self._make_server_args(
++                    reasoning_parser="auto", tool_call_parser="auto"
++                )
++                with _patch_hf_transformers(
++                    Mock(return_value=_DummyTokenizer([])), Mock(return_value=config)
++                ):
++                    resolve_auto_parsers(args)
++
++                self.assertEqual(_declared(args, "reasoning_parser"), "qwen4")
++                self.assertEqual(_declared(args, "tool_call_parser"), "qwen4")
++
++        args = self._make_server_args(reasoning_parser="auto", tool_call_parser="auto")
++        config = SimpleNamespace(
++            architectures=["Qwen4ExpForConditionalGeneration"],
++            model_type="qwen4_exp",
++            text_config=SimpleNamespace(source_model_type=None),
++        )
++        with _patch_hf_transformers(
++            Mock(return_value=_DummyTokenizer([])), Mock(return_value=config)
++        ):
++            resolve_auto_parsers(args)
++        self.assertIsNone(_declared(args, "reasoning_parser"))
++
+ 
+ if __name__ == "__main__":
+     unittest.main()

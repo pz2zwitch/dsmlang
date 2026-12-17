@@ -1,0 +1,135 @@
+# Build dsmlang in release mode, smoke-test the wheel, and publish it.
+#
+# Triggered by pushing a tag vX.Y.Z (X.Y.Z = the upstream sglang version).
+# Publishing uses PyPI Trusted Publishing (OIDC): no PyPI token is stored here.
+# The `testpypi` and `pypi` environments are configured in the repository
+# settings; give `pypi` a required reviewer so every upload waits for approval.
+#
+# Secrets: SONATYPE_GUIDE_TOKEN (release mode refuses to build without it).
+# Actions are pinned by commit SHA (tag in the comment).
+name: release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          enable-cache: false
+
+      - name: Version from tag
+        id: version
+        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Build (release mode)
+        env:
+          DSMLANG_AUDIT_FAIL: "1"
+          SONATYPE_GUIDE_TOKEN: ${{ secrets.SONATYPE_GUIDE_TOKEN }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: overlay/build.sh "$VERSION" build/release
+
+      # The dependency set includes ~8 GB of CUDA wheels; the runner image's
+      # preinstalled toolchains are removed to make room for the smoke test.
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+
+      - name: Smoke test (install with hashes, no GPU)
+        env:
+          UV_NO_CACHE: "1"
+        run: |
+          overlay/tests/fetch_remote_code.sh build/qwen4
+          uv venv -q -p 3.12 /tmp/venv
+          . /tmp/venv/bin/activate
+          uv pip sync -q --require-hashes build/release/requirements-hashes.txt
+          uv pip install -q --no-deps build/release/dist/dsmlang-*.whl
+          uv pip check
+          cd /tmp && python -s "$GITHUB_WORKSPACE/overlay/tests/smoke_linux.py" \
+              --remote-code "$GITHUB_WORKSPACE/build/qwen4/remote-code" \
+              --third-party "$GITHUB_WORKSPACE/build/release/third-party-imports.json"
+
+      - name: twine check
+        run: uvx twine check build/release/dist/*.whl
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: dist
+          path: build/release/dist/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: build-records
+          path: |
+            build/release/requirements-hashes.txt
+            build/release/audit-*.json
+            build/release/release-notes.md
+            build/release/static-check.txt
+            build/release/fetch.json
+          if-no-files-found: error
+
+  publish-testpypi:
+    needs: build
+    runs-on: ubuntu-24.04
+    environment:
+      name: testpypi
+      url: https://test.pypi.org/project/dsmlang/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: dist
+          path: dist
+      - name: Keep only the wheel
+        run: rm -f dist/*.cdx.json
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086  # v1.14.3
+        with:
+          repository-url: https://test.pypi.org/legacy/
+
+  publish-pypi:
+    needs: publish-testpypi
+    runs-on: ubuntu-24.04
+    environment:
+      name: pypi
+      url: https://pypi.org/project/dsmlang/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: dist
+          path: dist
+      - name: Keep only the wheel
+        run: rm -f dist/*.cdx.json
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086  # v1.14.3
+
+  github-release:
+    needs: publish-pypi
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          path: artifacts
+      - name: Create the GitHub release with the wheel, SBOM and build records
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+              --title "dsmlang ${GITHUB_REF_NAME#v}" \
+              --notes-file artifacts/build-records/release-notes.md \
+              artifacts/dist/* artifacts/build-records/*

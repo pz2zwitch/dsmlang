@@ -1,0 +1,43 @@
+From a8bdc3f31d33b1e90f9ef93ef0735e0b564c83a3 Mon Sep 17 00:00:00 2001
+From: Shaojun Liu <61072813+liu-shaojun@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 09:38:11 +0800
+Subject: [PATCH 09/17] [Fix] gdn/mamba: Cast tracked activations to the
+ conv-state dtype (#52974)
+
+(cherry picked from commit f0285287b57c0454e8bdcf600acb38dd775e4e75)
+---
+ python/sglang/srt/layers/attention/linear/gdn_backend.py | 4 +++-
+ python/sglang/srt/layers/attention/mamba/mamba.py        | 4 +++-
+ 2 files changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/python/sglang/srt/layers/attention/linear/gdn_backend.py b/python/sglang/srt/layers/attention/linear/gdn_backend.py
+index a308afa86a..16c963defb 100644
+--- a/python/sglang/srt/layers/attention/linear/gdn_backend.py
++++ b/python/sglang/srt/layers/attention/linear/gdn_backend.py
+@@ -1564,8 +1564,10 @@ class GDNAttnBackend(MambaAttnBackendBase):
+                 mixed_qkv_to_track = mixed_qkv[
+                     forward_metadata.track_conv_indices
+                 ].transpose(1, 2)
++                # Conv states use SGLANG_MAMBA_CONV_DTYPE, which can differ from the
++                # activation dtype (e.g. --dtype float16), and index_put rejects a mismatch.
+                 conv_states[forward_metadata.conv_states_mask_indices] = (
+-                    mixed_qkv_to_track
++                    mixed_qkv_to_track.to(conv_states.dtype)
+                 )
+ 
+             mixed_qkv = self._convolve_prefill(
+diff --git a/python/sglang/srt/layers/attention/mamba/mamba.py b/python/sglang/srt/layers/attention/mamba/mamba.py
+index d4d5de7ba0..0b7eddc5a5 100644
+--- a/python/sglang/srt/layers/attention/mamba/mamba.py
++++ b/python/sglang/srt/layers/attention/mamba/mamba.py
+@@ -579,7 +579,9 @@ class MambaMixer2(torch.nn.Module):
+                 and metadata.track_conv_indices is not None
+             ):
+                 x_to_track = x[:, metadata.track_conv_indices].transpose(0, 1)
+-                conv_state[metadata.conv_states_mask_indices] = x_to_track
++                conv_state[metadata.conv_states_mask_indices] = x_to_track.to(
++                    conv_state.dtype
++                )
+             ccfn = (
+                 causal_conv1d_fn
+                 if not use_triton_causal_conv

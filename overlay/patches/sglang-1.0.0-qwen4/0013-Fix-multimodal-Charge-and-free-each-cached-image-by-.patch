@@ -1,0 +1,246 @@
+From 37e222609bd294a664cb4a8482f54256beac3757 Mon Sep 17 00:00:00 2001
+From: Mick <mickjagger19@icloud.com>
+Date: Sun, 6 Dec 2026 21:48:10 -0500
+Subject: [PATCH 13/17] [Fix] multimodal: Charge and free each cached image by
+ its own bytes (#55604)
+
+Co-authored-by: Mick Qian <mickqian@users.noreply.github.com>
+Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 7c09df24c6812079ad37f46afbd9d533ea1c4cfe)
+---
+ .../srt/multimodal/media_artifacts/base.py    | 25 +++++-
+ .../srt/multimodal/processors/qwen_vl.py      | 87 +++++++++++--------
+ .../test_qwen_vl_preprocess_chunking.py       |  7 +-
+ 3 files changed, 79 insertions(+), 40 deletions(-)
+
+diff --git a/python/sglang/srt/multimodal/media_artifacts/base.py b/python/sglang/srt/multimodal/media_artifacts/base.py
+index f209d0f63f..4eb7cf70eb 100644
+--- a/python/sglang/srt/multimodal/media_artifacts/base.py
++++ b/python/sglang/srt/multimodal/media_artifacts/base.py
+@@ -25,7 +25,7 @@ from __future__ import annotations
+ 
+ import asyncio
+ from collections.abc import Mapping, Sequence
+-from dataclasses import dataclass
++from dataclasses import dataclass, replace
+ from typing import Any, Optional, Protocol, runtime_checkable
+ 
+ import numpy as np
+@@ -58,6 +58,7 @@ class MediaArtifact(Protocol):
+     content_digest: str
+     artifact_key: str
+     feature_hash: int
++    feature: Any
+ 
+     @property
+     def has_feature(self) -> bool: ...
+@@ -477,6 +478,24 @@ class MediaArtifactCacheMixin:
+             self.validate_artifact(artifact, entry)
+         return artifacts
+ 
++    async def _own_feature_storage(self, artifact: MediaArtifact) -> MediaArtifact:
++        """Copy a retained CPU feature that views a larger storage, such as its batch.
++
++        The cache charges a tensor its whole storage and frees it only when no
++        view is left, so a slice of a batch would cost and keep the whole batch.
++        """
++        feature = artifact.feature
++        if (
++            not isinstance(feature, torch.Tensor)
++            or feature.device.type != "cpu"
++            or feature.untyped_storage().nbytes() == feature.nbytes
++            # The cache would refuse it, so the copy would only be thrown away.
++            or feature.nbytes > self.mm_preprocess_cache.max_size_bytes
++        ):
++            return artifact
++        owned = await asyncio.wrap_future(self.io_executor.submit(feature.clone))
++        return replace(artifact, feature=owned)
++
+     async def _compute_cache_misses(
+         self,
+         misses_to_compute: Sequence[CacheMiss[str, MediaArtifact]],
+@@ -536,6 +555,10 @@ class MediaArtifactCacheMixin:
+                     )
+                 cache_value = artifact.cache_value()
+                 self.validate_artifact(cache_value, entry)
++                owned_value = await self._own_feature_storage(cache_value)
++                if cache_value is artifact:
++                    artifact = owned_value
++                cache_value = owned_value
+                 # 3. return full artifacts and retain cache-safe copies
+                 self.mm_preprocess_cache.complete_miss(
+                     missed,
+diff --git a/python/sglang/srt/multimodal/processors/qwen_vl.py b/python/sglang/srt/multimodal/processors/qwen_vl.py
+index 56641eb7e3..81ace69bb6 100644
+--- a/python/sglang/srt/multimodal/processors/qwen_vl.py
++++ b/python/sglang/srt/multimodal/processors/qwen_vl.py
+@@ -157,6 +157,14 @@ def _estimate_preprocess_bytes(
+     )
+ 
+ 
++def _keep(tensor: torch.Tensor) -> torch.Tensor:
++    return tensor
++
++
++def _to_cpu(tensor: torch.Tensor) -> torch.Tensor:
++    return tensor.cpu()
++
++
+ def _chunk_by_byte_budget(
+     costs: list[int], budget: int
+ ) -> list[tuple[list[int], bool]]:
+@@ -702,9 +710,9 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
+     ):
+         """Run the HF image processor under a bounded GPU memory budget.
+ 
+-        Images are split into byte-capped chunks; each chunk's output is moved
+-        to CPU and joined there. Single images over budget, and chunks that hit
+-        a GPU OOM, are retried on CPU.
++        Images are split into byte-capped chunks, and each image's output is
++        moved to CPU on its own. Single images over budget, and chunks that hit
++        a GPU OOM, are retried on CPU. Returns one feature per image.
+         """
+         on_gpu = processor_device is not None and str(processor_device) != "cpu"
+         if not on_gpu:
+@@ -712,7 +720,9 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
+                 features, grid = self._run_image_processor(
+                     processor, entries, image_kwargs, processor_device
+                 )
+-            return self._maybe_offload_features(features), grid
++            return self._split_per_image(
++                features, grid, len(entries), self._maybe_offload_features
++            )
+ 
+         factor, min_pixels, max_pixels = self._preprocess_cost_params(
+             processor, image_kwargs
+@@ -731,14 +741,19 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
+                     features, grid = self._run_image_processor(
+                         processor, entries, image_kwargs, processor_device
+                     )
+-                return self._maybe_offload_features(features), grid
++                return self._split_per_image(
++                    features, grid, len(entries), self._maybe_offload_features
++                )
+             except RuntimeError as e:
+                 if not is_cuda_out_of_memory(e):
+                     raise
+                 logger.warning("Qwen-VL image preprocessing OOM; retrying on CPU")
+             # Outside the except block, once the failed attempt's tensors are freed.
+             torch.cuda.empty_cache()
+-            return self._run_image_processor_on_cpu(processor, entries, image_kwargs)
++            features, grid = self._run_image_processor_on_cpu(
++                processor, entries, image_kwargs
++            )
++            return self._split_per_image(features, grid, len(entries), _keep)
+ 
+         feature_parts, grid_parts = [], []
+         for indices, oversized in groups:
+@@ -750,8 +765,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
+                         f, g = self._run_image_processor(
+                             processor, chunk, image_kwargs, processor_device
+                         )
+-                        if isinstance(f, torch.Tensor):
+-                            f = f.cpu()
++                        f, g = self._split_per_image(f, g, len(chunk), _to_cpu)
+                     done = True
+                 except RuntimeError as e:
+                     if not is_cuda_out_of_memory(e):
+@@ -763,11 +777,35 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
+                     torch.cuda.empty_cache()
+             if not done:
+                 f, g = self._run_image_processor_on_cpu(processor, chunk, image_kwargs)
+-            feature_parts.append(f)
+-            grid_parts.append(torch.as_tensor(g, dtype=torch.long))
+-        if not all(isinstance(f, torch.Tensor) for f in feature_parts):
++                f, g = self._split_per_image(f, g, len(chunk), _keep)
++            feature_parts.extend(f)
++            grid_parts.append(g)
++        return feature_parts, torch.cat(grid_parts, dim=0)
++
++    @staticmethod
++    def _split_per_image(features, image_grid_thw, num_images, offload):
++        """Split one processor output into a feature per image, offloading each.
++
++        A CPU copy of the whole batch would leave every image a view of one
++        storage, which the preprocess cache would charge, and keep, per image.
++        """
++        if not isinstance(features, torch.Tensor):
+             raise TypeError("Qwen-VL image processor must return pixel_values")
+-        return torch.cat(feature_parts, dim=0), torch.cat(grid_parts, dim=0)
++        image_grid_thw = torch.as_tensor(image_grid_thw, dtype=torch.long)
++        if image_grid_thw.ndim != 2 or image_grid_thw.shape != (num_images, 3):
++            raise ValueError(
++                "Qwen-VL image processor returned an invalid image_grid_thw shape: "
++                f"{tuple(image_grid_thw.shape)}"
++            )
++        feature_lengths = image_grid_thw.prod(dim=1).tolist()
++        if sum(feature_lengths) != features.shape[0]:
++            raise ValueError(
++                "Qwen-VL image processor feature count does not match image grids: "
++                f"{features.shape[0]} != {sum(feature_lengths)}"
++            )
++        return [
++            offload(part.contiguous()) for part in features.split(feature_lengths)
++        ], image_grid_thw
+ 
+     def _run_image_processor_on_cpu(self, processor, entries, image_kwargs):
+         features, grid = self._run_image_processor(
+@@ -811,31 +849,8 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
+             processor, entries, image_kwargs, processor_device
+         )
+ 
+-        if not isinstance(features, torch.Tensor):
+-            raise TypeError("Qwen-VL image processor must return pixel_values")
+-        if not isinstance(image_grid_thw, torch.Tensor):
+-            image_grid_thw = torch.as_tensor(image_grid_thw, dtype=torch.long)
+-        if image_grid_thw.ndim != 2 or image_grid_thw.shape != (len(entries), 3):
+-            raise ValueError(
+-                "Qwen-VL image processor returned an invalid image_grid_thw shape: "
+-                f"{tuple(image_grid_thw.shape)}"
+-            )
+-        feature_lengths = image_grid_thw.prod(dim=1).tolist()
+-        if sum(feature_lengths) != features.shape[0]:
+-            raise ValueError(
+-                "Qwen-VL image processor feature count does not match image grids: "
+-                f"{features.shape[0]} != {sum(feature_lengths)}"
+-            )
+-
+         artifacts = []
+-        feature_offset = 0
+-        for entry, grid, feature_length in zip(
+-            entries, image_grid_thw, feature_lengths
+-        ):
+-            feature = features[
+-                feature_offset : feature_offset + feature_length
+-            ].contiguous()
+-            feature_offset += feature_length
++        for entry, feature, grid in zip(entries, features, image_grid_thw):
+             # hash typed encoder inputs once on a miss; retain the complete
+             # digest even when cache_value drops the device feature
+             feature_hash = resolve_multimodal_item_hash(
+diff --git a/test/registered/unit/multimodal/test_qwen_vl_preprocess_chunking.py b/test/registered/unit/multimodal/test_qwen_vl_preprocess_chunking.py
+index c5c858b4c1..e36c3106bd 100644
+--- a/test/registered/unit/multimodal/test_qwen_vl_preprocess_chunking.py
++++ b/test/registered/unit/multimodal/test_qwen_vl_preprocess_chunking.py
+@@ -106,9 +106,9 @@ class TestChunkedRun(CustomTestCase):
+         self.assertEqual(len(calls), 3)
+         self.assertTrue(all(d == "cpu" for _, d in calls))
+         self.assertEqual(g.shape, (3, 3))
+-        self.assertEqual(f.shape[0], 12)
++        self.assertEqual([feature.shape[0] for feature in f], [4, 4, 4])
+ 
+-    def test_multi_chunk_on_gpu_joined_on_cpu(self):
++    def test_multi_chunk_on_gpu_returns_a_cpu_feature_per_image(self):
+         proc, calls = self._make()
+         per = qwen_vl._estimate_preprocess_bytes(
+             Image.new("RGB", (64, 64)),
+@@ -122,7 +122,8 @@ class TestChunkedRun(CustomTestCase):
+             )
+         self.assertEqual([n for n, _ in calls], [2, 2, 1])
+         self.assertEqual(g.shape, (5, 3))
+-        self.assertEqual(f.device.type, "cpu")
++        self.assertEqual([feature.device.type for feature in f], ["cpu"] * 5)
++        self.assertEqual([feature[0, 0].item() for feature in f], [0, 1, 0, 1, 0])
+ 
+     def test_oom_falls_back_to_cpu(self):
+         proc, calls = self._make(fail_on_gpu=True)

@@ -1,0 +1,1573 @@
+From 71c19f8b1dea3412f8217ea28924a57766b8f261 Mon Sep 17 00:00:00 2001
+From: caihuali95 <42954765+caihuali95@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 21:13:57 -0800
+Subject: [PATCH] [Fix] deps: Replace orjson with meteorjson to avoid its
+ unpatched RCE (#57401)
+
+Co-authored-by: Claude Opus 5.5 <noreply@anthropic.com>
+Co-authored-by: hnyls2002 <lsyincs@gmail.com>
+(cherry picked from commit 40bb7c23fda82de886ad720cfc8607f6cb0ad47d)
+---
+ python/pyproject.toml                         |  2 +-
+ python/pyproject_cpu.toml                     |  2 +-
+ python/pyproject_npu.toml                     |  2 +-
+ python/pyproject_other.toml                   |  2 +-
+ python/pyproject_xpu.toml                     |  2 +-
+ python/sglang/check_env.py                    |  2 +-
+ .../multimodal_gen/apps/webui/README.md       |  6 +-
+ .../multimodal_gen/apps/webui/__init__.py     |  4 +-
+ .../sglang/multimodal_gen/apps/webui/main.py  | 26 +++++++
+ .../runtime/entrypoints/cli/serve.py          |  9 ++-
+ python/sglang/srt/arg_groups/arg_utils.py     |  4 +-
+ python/sglang/srt/configs/load_config.py      |  4 +-
+ .../srt/disaggregation/encoder/http_server.py |  3 +-
+ .../srt/disaggregation/encoder/receiver.py    |  3 +-
+ python/sglang/srt/entrypoints/context.py      |  4 +-
+ python/sglang/srt/entrypoints/elastic_ep.py   |  2 +-
+ .../sglang/srt/entrypoints/harmony_utils.py   |  6 +-
+ python/sglang/srt/entrypoints/http_server.py  | 14 ++--
+ .../sglang/srt/entrypoints/ollama/serving.py  |  8 +--
+ .../srt/entrypoints/openai/serving_base.py    |  7 +-
+ .../srt/entrypoints/openai/serving_chat.py    | 14 ++--
+ .../entrypoints/openai/serving_classify.py    |  2 +-
+ .../entrypoints/openai/serving_completions.py |  3 +-
+ .../entrypoints/openai/serving_decisions.py   |  2 +-
+ .../entrypoints/openai/serving_embedding.py   |  2 +-
+ .../srt/entrypoints/openai/serving_rerank.py  |  2 +-
+ .../entrypoints/openai/serving_responses.py   | 26 +++----
+ .../srt/entrypoints/openai/serving_score.py   |  2 +-
+ .../openai/serving_transcription.py           |  3 +-
+ .../srt/entrypoints/systemone/serving.py      |  6 +-
+ python/sglang/srt/entrypoints/tool.py         |  4 +-
+ .../srt/function_call/base_format_detector.py |  4 +-
+ .../function_call/cohere_command4_detector.py |  6 +-
+ .../srt/function_call/iquest_q1_detector.py   |  4 +-
+ python/sglang/srt/function_call/utils.py      |  4 +-
+ .../storage/hf3fs/mini_3fs_metadata_server.py | 12 ++--
+ .../models/unlimited_ocr_v2_support/chat.py   |  9 +--
+ python/sglang/srt/rust_server/server.py       |  8 +--
+ .../srt/sampling/custom_logit_processor.py    |  4 +-
+ python/sglang/srt/utils/auth.py               |  3 +-
+ python/sglang/srt/utils/common.py             |  6 +-
+ python/sglang/srt/utils/json_response.py      | 40 ++++++++---
+ python/sglang/srt/utils/log_utils.py          |  4 +-
+ .../openai/test_serving_responses.py          | 22 +++---
+ .../unlimited_ocr_v2/test_document_split.py   |  3 +-
+ .../rust/shared/test_rust_server_extension.py |  6 +-
+ .../unit/utils/test_json_response.py          | 69 ++++++++++++++++---
+ 47 files changed, 250 insertions(+), 132 deletions(-)
+
+diff --git a/python/pyproject.toml b/python/pyproject.toml
+index 10c2d8914b..8c1754f75e 100755
+--- a/python/pyproject.toml
++++ b/python/pyproject.toml
+@@ -48,6 +48,7 @@ dependencies = [
+   "IPython",
+   "kernels>=0.14.1,<0.15",
+   "llguidance>=1.7.6,<2.0.0",
++  "meteorjson>=3.13.0,<4",
+   "mistral_common>=1.11.5",
+   "modelscope",
+   "msgspec",
+@@ -60,7 +61,6 @@ dependencies = [
+   "nvshmem4py-cu13",
+   "openai==2.8.0",
+   "openai-harmony==0.0.4",
+-  "orjson",
+   "outlines==0.1.11",
+   "packaging",
+   "partial_json_parser",
+diff --git a/python/pyproject_cpu.toml b/python/pyproject_cpu.toml
+index ff13714c64..3e426b1c69 100644
+--- a/python/pyproject_cpu.toml
++++ b/python/pyproject_cpu.toml
+@@ -36,6 +36,7 @@ dependencies = [
+   "interegular",
+   "IPython",
+   "llguidance>=1.7.6,<2.0.0",
++  "meteorjson>=3.13.0,<4",
+   "mistral_common>=1.11.5",
+   "modelscope",
+   "msgspec",
+@@ -43,7 +44,6 @@ dependencies = [
+   "numpy",
+   "openai==2.6.1",
+   "openai-harmony==0.0.4",
+-  "orjson",
+   "outlines==0.1.11",
+   "packaging",
+   "partial_json_parser",
+diff --git a/python/pyproject_npu.toml b/python/pyproject_npu.toml
+index 47284904e5..81f11c0929 100644
+--- a/python/pyproject_npu.toml
++++ b/python/pyproject_npu.toml
+@@ -38,6 +38,7 @@ dependencies = [
+   "interegular",
+   "IPython",
+   "llguidance>=1.7.6,<2.0.0",
++  "meteorjson>=3.13.0,<4",
+   "mistral_common>=1.11.5",
+   "modelscope",
+   "msgspec",
+@@ -45,7 +46,6 @@ dependencies = [
+   "numpy",
+   "openai==2.6.1",
+   "openai-harmony==0.0.4",
+-  "orjson",
+   "outlines==0.1.11",
+   "packaging",
+   "partial_json_parser",
+diff --git a/python/pyproject_other.toml b/python/pyproject_other.toml
+index f9d69c3a20..1c59c7f320 100755
+--- a/python/pyproject_other.toml
++++ b/python/pyproject_other.toml
+@@ -40,6 +40,7 @@ runtime_base = [
+   "interegular",
+   "IPython",
+   "llguidance>=1.7.6,<2.0.0",
++  "meteorjson>=3.13.0,<4",
+   "mistral_common>=1.11.5",
+   "modelscope",
+   "msgspec",
+@@ -47,7 +48,6 @@ runtime_base = [
+   "numpy",
+   "openai==2.6.1",
+   "openai-harmony==0.0.4",
+-  "orjson",
+   "packaging",
+   "partial_json_parser",
+   # The Rust image pipeline (dynamo-multimodal) reproduces Pillow 12.x bicubic.
+diff --git a/python/pyproject_xpu.toml b/python/pyproject_xpu.toml
+index f1b41b6c46..3163cb6586 100644
+--- a/python/pyproject_xpu.toml
++++ b/python/pyproject_xpu.toml
+@@ -36,6 +36,7 @@ dependencies = [
+   "interegular",
+   "IPython",
+   "llguidance>=1.7.6,<2.0.0",
++  "meteorjson>=3.13.0,<4",
+   "mistral_common>=1.11.5",
+   "modelscope",
+   "msgspec",
+@@ -43,7 +44,6 @@ dependencies = [
+   "numpy",
+   "openai==2.6.1",
+   "openai-harmony==0.0.4",
+-  "orjson",
+   "outlines==0.1.11",
+   "outlines_core==0.1.26",
+   "packaging",
+diff --git a/python/sglang/check_env.py b/python/sglang/check_env.py
+index 1868daed84..f1076b5cc2 100644
+--- a/python/sglang/check_env.py
++++ b/python/sglang/check_env.py
+@@ -33,8 +33,8 @@ PACKAGE_LIST = [
+     "fastapi",
+     "huggingface_hub",
+     "interegular",
++    "meteorjson",
+     "modelscope",
+-    "orjson",
+     "outlines",
+     "packaging",
+     "psutil",
+diff --git a/python/sglang/multimodal_gen/apps/webui/README.md b/python/sglang/multimodal_gen/apps/webui/README.md
+index 6dad373870..707c7df92e 100644
+--- a/python/sglang/multimodal_gen/apps/webui/README.md
++++ b/python/sglang/multimodal_gen/apps/webui/README.md
+@@ -5,12 +5,14 @@ tuning and real-time previews.
+ 
+ ## Prerequisites
+ 
+-The WebUI runs on Gradio. To get started, install Gradio first:
++The WebUI runs on Gradio. To get started, install Gradio together with meteorjson's `orjson` extra:
+ 
+ ```bash
+-pip install gradio==6.1.0
++pip install gradio==6.1.0 'meteorjson[orjson]>=3.13.0,<4'
+ ```
+ 
++Gradio imports orjson itself, and its default response class renders JSON with it. orjson has unpatched code-execution bugs, so `--webui` refuses to start unless that import loads meteorjson, Trail of Bits' fixed fork. The `orjson` extra makes it do so. The original `orjson` package stays installed, because Gradio requires it, but it is no longer loaded. Restart any WebUI that was running before you installed the extra.
++
+ ## Launch WebUI Service
+ 
+ SGLang Diffusion now includes an integrated WebUI. Simply add the `--webui` parameter when starting the service.
+diff --git a/python/sglang/multimodal_gen/apps/webui/__init__.py b/python/sglang/multimodal_gen/apps/webui/__init__.py
+index fa9add784c..d7510cd7f4 100644
+--- a/python/sglang/multimodal_gen/apps/webui/__init__.py
++++ b/python/sglang/multimodal_gen/apps/webui/__init__.py
+@@ -1,3 +1,3 @@
+-from .main import run_sgl_diffusion_webui
++from .main import require_gradio_json_redirect, run_sgl_diffusion_webui
+ 
+-__all__ = ["run_sgl_diffusion_webui"]
++__all__ = ["require_gradio_json_redirect", "run_sgl_diffusion_webui"]
+diff --git a/python/sglang/multimodal_gen/apps/webui/main.py b/python/sglang/multimodal_gen/apps/webui/main.py
+index 1e0f49739b..145c180171 100644
+--- a/python/sglang/multimodal_gen/apps/webui/main.py
++++ b/python/sglang/multimodal_gen/apps/webui/main.py
+@@ -1,3 +1,4 @@
++import importlib
+ import os
+ 
+ from sglang.multimodal_gen.apps.webui.minimax_h3 import (
+@@ -14,9 +15,34 @@ from sglang.multimodal_gen.runtime.scheduler_client import sync_scheduler_client
+ from sglang.multimodal_gen.runtime.server_args import ServerArgs
+ from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+ from sglang.srt.environ import envs
++from sglang.srt.utils.json_response import orjson_import_is_safe
+ 
+ logger = init_logger(__name__)
+ 
++WEBUI_INSTALL_COMMAND = "pip install gradio==6.1.0 'meteorjson[orjson]>=3.13.0,<4'"
++
++
++def require_gradio_json_redirect() -> None:
++    """Refuse to serve the WebUI unless Gradio imports and renders with meteorjson.
++
++    Gradio imports orjson itself, so SGLang's own switch to meteorjson does not
++    cover it; the ``meteorjson[orjson]`` extra redirects that import. Gradio is
++    imported here so a missing or broken install fails before anything starts.
++    """
++    try:
++        importlib.import_module("gradio")
++    except Exception as error:
++        raise RuntimeError(
++            f"--webui could not import Gradio ({error!r}). Run "
++            f"{WEBUI_INSTALL_COMMAND} and start the server again."
++        ) from error
++    if not orjson_import_is_safe():
++        raise RuntimeError(
++            "--webui needs the meteorjson[orjson] extra: Gradio renders its JSON "
++            "responses with orjson, which has unpatched code-execution bugs. Run "
++            f"{WEBUI_INSTALL_COMMAND} and start the server again."
++        )
++
+ 
+ def run_sgl_diffusion_webui(server_args: ServerArgs):
+     if is_minimax_h3(server_args):
+diff --git a/python/sglang/multimodal_gen/runtime/entrypoints/cli/serve.py b/python/sglang/multimodal_gen/runtime/entrypoints/cli/serve.py
+index 97db01912e..a787f7281f 100644
+--- a/python/sglang/multimodal_gen/runtime/entrypoints/cli/serve.py
++++ b/python/sglang/multimodal_gen/runtime/entrypoints/cli/serve.py
+@@ -6,7 +6,10 @@ import argparse
+ import os
+ from typing import cast
+ 
+-from sglang.multimodal_gen.apps.webui import run_sgl_diffusion_webui
++from sglang.multimodal_gen.apps.webui import (
++    require_gradio_json_redirect,
++    run_sgl_diffusion_webui,
++)
+ from sglang.multimodal_gen.runtime.entrypoints.cli.cli_types import CLISubcommand
+ from sglang.multimodal_gen.runtime.entrypoints.cli.utils import (
+     add_resolved_pipeline_config_cli_args,
+@@ -41,6 +44,10 @@ def execute_serve_cmd(args: argparse.Namespace, unknown_args: list[str] | None =
+         default_args={"warmup_mode": "server"},
+     )
+ 
++    if server_args.webui:
++        # Before anything launches, so an unsafe install never starts serving.
++        require_gradio_json_redirect()
++
+     dispatch_launch(server_args)
+ 
+     if server_args.webui:
+diff --git a/python/sglang/srt/arg_groups/arg_utils.py b/python/sglang/srt/arg_groups/arg_utils.py
+index d7532b1a5e..a140130eb9 100644
+--- a/python/sglang/srt/arg_groups/arg_utils.py
++++ b/python/sglang/srt/arg_groups/arg_utils.py
+@@ -55,9 +55,9 @@ from typing import (
+     get_type_hints,
+ )
+ 
++import meteorjson
+ import msgspec
+ import msgspec.structs
+-import orjson
+ 
+ A = Annotated
+ 
+@@ -428,7 +428,7 @@ def nullable_str(val: str):
+ 
+ def json_list_type(value):
+     try:
+-        return orjson.loads(value)
++        return meteorjson.loads(value)
+     except json.JSONDecodeError:
+         raise argparse.ArgumentTypeError(
+             f"Invalid JSON list: {value}. Please provide a valid JSON list."
+diff --git a/python/sglang/srt/configs/load_config.py b/python/sglang/srt/configs/load_config.py
+index 5897ba5338..79320f0585 100644
+--- a/python/sglang/srt/configs/load_config.py
++++ b/python/sglang/srt/configs/load_config.py
+@@ -6,7 +6,7 @@ import logging
+ from dataclasses import dataclass, field
+ from typing import TYPE_CHECKING, Any, List, Optional, Union
+ 
+-import orjson
++import meteorjson
+ 
+ from sglang.srt.configs.modelopt_config import ModelOptConfig
+ from sglang.srt.utils import is_hip
+@@ -133,7 +133,7 @@ class LoadConfig:
+     def __post_init__(self):
+         model_loader_extra_config = self.model_loader_extra_config or {}
+         if isinstance(model_loader_extra_config, str):
+-            self.model_loader_extra_config = orjson.loads(model_loader_extra_config)
++            self.model_loader_extra_config = meteorjson.loads(model_loader_extra_config)
+         self._verify_load_format()
+ 
+         if self.ignore_patterns is not None and len(self.ignore_patterns) > 0:
+diff --git a/python/sglang/srt/disaggregation/encoder/http_server.py b/python/sglang/srt/disaggregation/encoder/http_server.py
+index 8423965a87..bcbe3059e6 100644
+--- a/python/sglang/srt/disaggregation/encoder/http_server.py
++++ b/python/sglang/srt/disaggregation/encoder/http_server.py
+@@ -21,7 +21,7 @@ import requests as http_requests
+ import uvicorn
+ import zmq
+ from fastapi import Body, FastAPI
+-from fastapi.responses import ORJSONResponse, Response
++from fastapi.responses import Response
+ 
+ import sglang.srt.disaggregation.encoder.server as server_module
+ from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
+@@ -59,6 +59,7 @@ from sglang.srt.runtime_context import (
+ from sglang.srt.server_args import ServerArgs
+ from sglang.srt.utils import configure_logger
+ from sglang.srt.utils.auth import add_api_key_middleware
++from sglang.srt.utils.json_response import ORJSONResponse
+ from sglang.srt.utils.network import NetworkAddress, get_local_ip_auto
+ 
+ logger = logging.getLogger(__name__)
+diff --git a/python/sglang/srt/disaggregation/encoder/receiver.py b/python/sglang/srt/disaggregation/encoder/receiver.py
+index 66fce1765f..908617e6c0 100644
+--- a/python/sglang/srt/disaggregation/encoder/receiver.py
++++ b/python/sglang/srt/disaggregation/encoder/receiver.py
+@@ -22,7 +22,7 @@ import zmq
+ import zmq.asyncio
+ from aiohttp import ClientSession, ClientTimeout
+ from fastapi import FastAPI
+-from fastapi.responses import ORJSONResponse, Response
++from fastapi.responses import Response
+ from transformers import PretrainedConfig
+ 
+ from sglang.srt.distributed.parallel_state import get_mooncake_transfer_engine
+@@ -53,6 +53,7 @@ from sglang.srt.runtime_context import (
+     get_serving,
+ )
+ from sglang.srt.server_args import ServerArgs
++from sglang.srt.utils.json_response import ORJSONResponse
+ from sglang.srt.utils.network import (
+     NetworkAddress,
+     get_local_ip_auto,
+diff --git a/python/sglang/srt/entrypoints/context.py b/python/sglang/srt/entrypoints/context.py
+index c310c3e200..37c914fc3b 100644
+--- a/python/sglang/srt/entrypoints/context.py
++++ b/python/sglang/srt/entrypoints/context.py
+@@ -4,7 +4,7 @@ import logging
+ from abc import ABC, abstractmethod
+ from typing import Union
+ 
+-import orjson
++import meteorjson
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -147,7 +147,7 @@ class HarmonyContext(ConversationContext):
+         if isinstance(tool_session, Tool):
+             return await tool_session.get_result(self)
+         tool_name = last_msg.recipient.split(".")[1]
+-        args = orjson.loads(last_msg.content[0].text)
++        args = meteorjson.loads(last_msg.content[0].text)
+         result = await tool_session.call_tool(tool_name, args)
+         result_str = result.content[0].text
+         content = TextContent(text=result_str)
+diff --git a/python/sglang/srt/entrypoints/elastic_ep.py b/python/sglang/srt/entrypoints/elastic_ep.py
+index 59f55cc6a2..58a43819a0 100644
+--- a/python/sglang/srt/entrypoints/elastic_ep.py
++++ b/python/sglang/srt/entrypoints/elastic_ep.py
+@@ -4,9 +4,9 @@ import json
+ from http import HTTPStatus
+ 
+ from fastapi import APIRouter, Request
+-from fastapi.responses import ORJSONResponse
+ 
+ from sglang.srt.runtime_context import get_exec
++from sglang.srt.utils.json_response import ORJSONResponse
+ 
+ router = APIRouter()
+ 
+diff --git a/python/sglang/srt/entrypoints/harmony_utils.py b/python/sglang/srt/entrypoints/harmony_utils.py
+index dd040e07c2..1d305dc799 100644
+--- a/python/sglang/srt/entrypoints/harmony_utils.py
++++ b/python/sglang/srt/entrypoints/harmony_utils.py
+@@ -7,7 +7,7 @@ import logging
+ from collections.abc import Iterable
+ from typing import Optional, Union
+ 
+-import orjson
++import meteorjson
+ from openai.types.responses import (
+     ResponseCodeInterpreterToolCall,
+     ResponseOutputItem,
+@@ -229,7 +229,7 @@ def parse_response_input(
+             else response_msg.get("arguments") or "{}"
+         )
+         if isinstance(arguments, dict):
+-            arguments = orjson.dumps(arguments).decode()
++            arguments = meteorjson.dumps(arguments).decode()
+         msg = Message.from_role_and_content(Role.ASSISTANT, arguments)
+         msg = msg.with_channel("commentary")
+         msg = msg.with_recipient(f"functions.{response_msg['name']}")
+@@ -299,7 +299,7 @@ def parse_output_message(message: Message):
+         if len(message.content) != 1:
+             raise ValueError("Invalid number of contents in browser message")
+         content = message.content[0]
+-        browser_call = orjson.loads(content.text)
++        browser_call = meteorjson.loads(content.text)
+         # TODO: translate to url properly!
+         if recipient == "browser.search":
+             action = ActionSearch(
+diff --git a/python/sglang/srt/entrypoints/http_server.py b/python/sglang/srt/entrypoints/http_server.py
+index a60657fbd7..dcd8457d85 100644
+--- a/python/sglang/srt/entrypoints/http_server.py
++++ b/python/sglang/srt/entrypoints/http_server.py
+@@ -48,8 +48,8 @@ from typing import (
+ )
+ 
+ import aiohttp
++import meteorjson
+ import numpy as np
+-import orjson
+ import requests
+ import setproctitle
+ import torch
+@@ -70,7 +70,7 @@ from fastapi import (
+ from fastapi.encoders import jsonable_encoder
+ from fastapi.exceptions import RequestValidationError
+ from fastapi.middleware.cors import CORSMiddleware
+-from fastapi.responses import ORJSONResponse, Response, StreamingResponse
++from fastapi.responses import Response, StreamingResponse
+ from fastapi.routing import APIRoute
+ from pydantic import ValidationError
+ from uvicorn.supervisors.multiprocess import Multiprocess
+@@ -212,6 +212,7 @@ from sglang.srt.utils import (
+ )
+ from sglang.srt.utils.auth import add_api_key_middleware
+ from sglang.srt.utils.json_response import (
++    ORJSONResponse,
+     SGLangORJSONResponse,
+     dumps_json,
+     model_json_response,
+@@ -476,14 +477,15 @@ async def lifespan(fast_api_app: FastAPI):
+ 
+ # Fast API
+ class ORJSONRequest(Request):
+-    """Request whose ``json()`` uses orjson, for the tens-of-MB multimodal
++    """Request whose ``json()`` uses meteorjson, for the tens-of-MB multimodal
+     bodies FastAPI would otherwise hand to stdlib json. Stricter than stdlib
+-    on bare NaN/Infinity and >64-bit ints: those now 400 instead of parsing.
++    on bare NaN/Infinity and on numbers past the float64 range: those now 400
++    instead of parsing. Integers past 64 bits decode as floats, not ints.
+     """
+ 
+     async def json(self) -> Any:
+         if not hasattr(self, "_json"):
+-            self._json = orjson.loads(await self.body())
++            self._json = meteorjson.loads(await self.body())
+         return self._json
+ 
+ 
+@@ -2278,7 +2280,7 @@ async def vertex_generate(
+     )
+     ret = await generate_request(req, raw_request)
+     if isinstance(ret, Response) and ret.status_code == 200 and hasattr(ret, "body"):
+-        return ORJSONResponse({"predictions": orjson.loads(ret.body)})
++        return ORJSONResponse({"predictions": meteorjson.loads(ret.body)})
+     return ret
+ 
+     return ORJSONResponse({"predictions": ret})
+diff --git a/python/sglang/srt/entrypoints/ollama/serving.py b/python/sglang/srt/entrypoints/ollama/serving.py
+index fb62ce6e85..b1f7b00fd7 100644
+--- a/python/sglang/srt/entrypoints/ollama/serving.py
++++ b/python/sglang/srt/entrypoints/ollama/serving.py
+@@ -9,7 +9,7 @@ import time
+ from datetime import datetime, timezone
+ from typing import AsyncIterator, Union
+ 
+-import orjson
++import meteorjson
+ from fastapi import Request
+ from fastapi.responses import StreamingResponse
+ 
+@@ -164,7 +164,7 @@ class OllamaServing:
+                         done=False,
+                     )
+ 
+-                yield orjson.dumps(response.model_dump()) + b"\n"
++                yield meteorjson.dumps(response.model_dump()) + b"\n"
+ 
+         return StreamingResponse(
+             generate_stream(),
+@@ -194,7 +194,7 @@ class OllamaServing:
+             if request.stream:
+                 # Return streaming response with done=True
+                 async def empty_stream() -> AsyncIterator[bytes]:
+-                    yield orjson.dumps(empty_response.model_dump()) + b"\n"
++                    yield meteorjson.dumps(empty_response.model_dump()) + b"\n"
+ 
+                 return StreamingResponse(
+                     empty_stream(),
+@@ -280,7 +280,7 @@ class OllamaServing:
+                         done=False,
+                     )
+ 
+-                yield orjson.dumps(response.model_dump()) + b"\n"
++                yield meteorjson.dumps(response.model_dump()) + b"\n"
+ 
+         return StreamingResponse(
+             generate_stream(),
+diff --git a/python/sglang/srt/entrypoints/openai/serving_base.py b/python/sglang/srt/entrypoints/openai/serving_base.py
+index aef6057c90..7872d26dc5 100644
+--- a/python/sglang/srt/entrypoints/openai/serving_base.py
++++ b/python/sglang/srt/entrypoints/openai/serving_base.py
+@@ -6,9 +6,9 @@ import logging
+ from abc import ABC, abstractmethod
+ from typing import TYPE_CHECKING, Any, List, Optional, Tuple, Union
+ 
+-import orjson
++import meteorjson
+ from fastapi import HTTPException, Request
+-from fastapi.responses import ORJSONResponse, StreamingResponse
++from fastapi.responses import StreamingResponse
+ 
+ from sglang.srt.constants import ROUTING_KEY_HEADER
+ from sglang.srt.entrypoints.openai.encoding_dsv32 import DS32EncodingError
+@@ -17,6 +17,7 @@ from sglang.srt.managers.io_struct import EmbeddingReqInput, GenerateReqInput
+ from sglang.srt.observability.req_time_stats import monotonic_time
+ from sglang.srt.runtime_context import get_observability
+ from sglang.srt.server_args import ServerArgs
++from sglang.srt.utils.json_response import ORJSONResponse
+ 
+ if TYPE_CHECKING:
+     from sglang.srt.managers.tokenizer_manager import TokenizerManager
+@@ -242,7 +243,7 @@ class OpenAIServingBase(ABC):
+         header = get_observability().tokenizer_metrics_custom_labels_header
+         try:
+             raw_labels = (
+-                orjson.loads(raw_request.headers.get(header))
++                meteorjson.loads(raw_request.headers.get(header))
+                 if raw_request and raw_request.headers.get(header)
+                 else None
+             )
+diff --git a/python/sglang/srt/entrypoints/openai/serving_chat.py b/python/sglang/srt/entrypoints/openai/serving_chat.py
+index fc6734e9f3..ba3f31b354 100644
+--- a/python/sglang/srt/entrypoints/openai/serving_chat.py
++++ b/python/sglang/srt/entrypoints/openai/serving_chat.py
+@@ -31,7 +31,7 @@ class ThinkingMode(str, Enum):
+ 
+ 
+ import jinja2
+-import orjson
++import meteorjson
+ from fastapi import Request
+ 
+ try:
+@@ -45,7 +45,7 @@ _CHAT_TEMPLATE_CLIENT_ERRORS: tuple[type[BaseException], ...] = (
+     jinja2.TemplateError,
+     TypeError,
+ ) + _MISTRAL_COMMON_ERRORS
+-from fastapi.responses import ORJSONResponse, Response, StreamingResponse
++from fastapi.responses import Response, StreamingResponse
+ from jsonschema import Draft202012Validator, SchemaError
+ 
+ from sglang.srt.entrypoints.openai import (
+@@ -147,7 +147,7 @@ from sglang.srt.sampling.sampling_params import (
+     set_request_reasoning_end_token_ids,
+     set_request_reasoning_in_grammar,
+ )
+-from sglang.srt.utils.json_response import model_json_response
++from sglang.srt.utils.json_response import ORJSONResponse, model_json_response
+ from sglang.srt.utils.weight_versions import build_endpoint_weight_version_metadata
+ 
+ if TYPE_CHECKING:
+@@ -207,8 +207,8 @@ def normalize_tool_content(role: str, content):
+ def parse_tool_call_arguments(arguments: str) -> dict[str, Any]:
+     """Parse OpenAI tool call arguments for chat templates."""
+     try:
+-        parsed_arguments = orjson.loads(arguments)
+-    except orjson.JSONDecodeError as exc:
++        parsed_arguments = meteorjson.loads(arguments)
++    except meteorjson.JSONDecodeError as exc:
+         raise ValueError(
+             "Assistant tool call function.arguments must be valid JSON."
+         ) from exc
+@@ -2650,7 +2650,7 @@ class OpenAIServingChat(OpenAIServingBase):
+         if use_cache:
+             try:
+                 # Key order is part of the key: templates render dicts in their given order.
+-                cache_key = orjson.dumps(
++                cache_key = meteorjson.dumps(
+                     (
+                         getattr(
+                             self.tokenizer_manager.tokenizer,
+@@ -3780,7 +3780,7 @@ class OpenAIServingChat(OpenAIServingBase):
+                 finish_reason["type"] = "tool_calls"
+                 finish_reason["matched"] = None
+             try:
+-                tool_call_data = orjson.loads(text)
++                tool_call_data = meteorjson.loads(text)
+                 if isinstance(tool_call_data, dict):
+                     tool_call_data = [tool_call_data]
+                 if not isinstance(tool_call_data, list):
+diff --git a/python/sglang/srt/entrypoints/openai/serving_classify.py b/python/sglang/srt/entrypoints/openai/serving_classify.py
+index da80bc90a9..72d2746306 100644
+--- a/python/sglang/srt/entrypoints/openai/serving_classify.py
++++ b/python/sglang/srt/entrypoints/openai/serving_classify.py
+@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
+ import torch
+ import torch.nn.functional as F
+ from fastapi import Request
+-from fastapi.responses import ORJSONResponse
+ 
+ from sglang.srt.entrypoints.openai.protocol import (
+     ClassifyRequest,
+@@ -17,6 +16,7 @@ from sglang.srt.entrypoints.openai.protocol import (
+ )
+ from sglang.srt.entrypoints.openai.serving_base import OpenAIServingBase
+ from sglang.srt.managers.io_struct import EmbeddingReqInput
++from sglang.srt.utils.json_response import ORJSONResponse
+ 
+ if TYPE_CHECKING:
+     from sglang.srt.managers.tokenizer_manager import TokenizerManager
+diff --git a/python/sglang/srt/entrypoints/openai/serving_completions.py b/python/sglang/srt/entrypoints/openai/serving_completions.py
+index 6283bcb700..6f015849e1 100644
+--- a/python/sglang/srt/entrypoints/openai/serving_completions.py
++++ b/python/sglang/srt/entrypoints/openai/serving_completions.py
+@@ -7,7 +7,7 @@ from http import HTTPStatus
+ from typing import TYPE_CHECKING, Any
+ 
+ from fastapi import Request
+-from fastapi.responses import ORJSONResponse, StreamingResponse
++from fastapi.responses import StreamingResponse
+ 
+ from sglang.srt.entrypoints.openai.protocol import (
+     CompletionRequest,
+@@ -37,6 +37,7 @@ from sglang.srt.parser.code_completion_parser import (
+     generate_completion_prompt_from_request,
+ )
+ from sglang.srt.runtime_context import get_serving
++from sglang.srt.utils.json_response import ORJSONResponse
+ from sglang.srt.utils.weight_versions import build_endpoint_weight_version_metadata
+ 
+ if TYPE_CHECKING:
+diff --git a/python/sglang/srt/entrypoints/openai/serving_decisions.py b/python/sglang/srt/entrypoints/openai/serving_decisions.py
+index 6248d41aa9..9af0ca4d67 100644
+--- a/python/sglang/srt/entrypoints/openai/serving_decisions.py
++++ b/python/sglang/srt/entrypoints/openai/serving_decisions.py
+@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Tuple
+ 
+ import msgspec
+ from fastapi import Request
+-from fastapi.responses import ORJSONResponse
+ from transformers import PreTrainedTokenizerBase
+ 
+ from sglang.srt.entrypoints.openai.protocol import (
+@@ -30,6 +29,7 @@ from sglang.srt.multimodal.media_io import ImageData
+ from sglang.srt.parser.jinja_template_utils import process_content_for_template_format
+ from sglang.srt.parser.reasoning_parser import ReasoningParser
+ from sglang.srt.runtime_context import get_exec
++from sglang.srt.utils.json_response import ORJSONResponse
+ 
+ if TYPE_CHECKING:
+     from sglang.srt.entrypoints.openai.serving_chat import OpenAIServingChat
+diff --git a/python/sglang/srt/entrypoints/openai/serving_embedding.py b/python/sglang/srt/entrypoints/openai/serving_embedding.py
+index ed52ef8323..abc11cdac7 100644
+--- a/python/sglang/srt/entrypoints/openai/serving_embedding.py
++++ b/python/sglang/srt/entrypoints/openai/serving_embedding.py
+@@ -6,7 +6,6 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
+ 
+ import jinja2
+ from fastapi import Request
+-from fastapi.responses import ORJSONResponse
+ 
+ from sglang.srt.entrypoints.openai.protocol import (
+     EmbeddingObject,
+@@ -21,6 +20,7 @@ from sglang.srt.entrypoints.openai.utils import convert_embeds_to_tensors
+ from sglang.srt.managers.io_struct import EmbeddingReqInput
+ from sglang.srt.parser.conversation import generate_embedding_convs
+ from sglang.srt.parser.jinja_template_utils import process_content_for_template_format
++from sglang.srt.utils.json_response import ORJSONResponse
+ 
+ if TYPE_CHECKING:
+     from sglang.srt.managers.tokenizer_manager import TokenizerManager
+diff --git a/python/sglang/srt/entrypoints/openai/serving_rerank.py b/python/sglang/srt/entrypoints/openai/serving_rerank.py
+index 7bf410a07e..07596a3c30 100644
+--- a/python/sglang/srt/entrypoints/openai/serving_rerank.py
++++ b/python/sglang/srt/entrypoints/openai/serving_rerank.py
+@@ -4,7 +4,6 @@ import math
+ from typing import Any, Dict, List, Optional, Union
+ 
+ from fastapi import Request
+-from fastapi.responses import ORJSONResponse
+ 
+ from sglang.srt.entrypoints.openai.protocol import (
+     ChatCompletionMessageContentImagePart,
+@@ -17,6 +16,7 @@ from sglang.srt.entrypoints.openai.protocol import (
+ )
+ from sglang.srt.entrypoints.openai.serving_base import OpenAIServingBase
+ from sglang.srt.managers.io_struct import EmbeddingReqInput, GenerateReqInput
++from sglang.srt.utils.json_response import ORJSONResponse
+ 
+ logger = logging.getLogger(__name__)
+ 
+diff --git a/python/sglang/srt/entrypoints/openai/serving_responses.py b/python/sglang/srt/entrypoints/openai/serving_responses.py
+index e9a4d2d139..74cb217e06 100644
+--- a/python/sglang/srt/entrypoints/openai/serving_responses.py
++++ b/python/sglang/srt/entrypoints/openai/serving_responses.py
+@@ -14,9 +14,8 @@ from typing import TYPE_CHECKING, Any, AsyncGenerator, AsyncIterator, Optional,
+ 
+ import jinja2
+ import openai.types.responses as openai_responses_types
+-import orjson
++import meteorjson
+ from fastapi import Request
+-from fastapi.responses import ORJSONResponse
+ from openai.types.responses import (
+     ResponseOutputText,
+     ResponseReasoningItem,
+@@ -45,6 +44,7 @@ from openai.types.responses.response_reasoning_summary_part_done_event import (
+ from openai_harmony import Message as OpenAIMessage
+ from pydantic import TypeAdapter
+ 
++from sglang.srt.utils.json_response import ORJSONResponse
+ from sglang.srt.entrypoints.context import (
+     ConversationContext,
+     HarmonyContext,
+@@ -1344,7 +1344,7 @@ class OpenAIServingResponses(OpenAIServingChat):
+     def _parse_required_tool_json(content: str) -> tuple[str, list[ToolCallItem]]:
+         calls = []
+         try:
+-            tool_call_data = orjson.loads(content)
++            tool_call_data = meteorjson.loads(content)
+             if isinstance(tool_call_data, dict):
+                 tool_call_data = [tool_call_data]
+             if isinstance(tool_call_data, list):
+@@ -1606,18 +1606,18 @@ class OpenAIServingResponses(OpenAIServingChat):
+         msg_type = message.get("type")
+         if msg_type == "function_call":
+             # Coerce ``arguments`` to a valid JSON-object string so the chat
+-            # template's unconditional ``orjson.loads`` survives truncated or
++            # template's unconditional ``meteorjson.loads`` survives truncated or
+             # dict-shaped echoes.
+             raw = message.get("arguments")
+             if isinstance(raw, str):
+                 try:
+-                    parsed = orjson.loads(raw) if raw else None
+-                except orjson.JSONDecodeError:
++                    parsed = meteorjson.loads(raw) if raw else None
++                except meteorjson.JSONDecodeError:
+                     parsed = None
+                 if not isinstance(parsed, dict):
+                     raw = "{}"
+             elif isinstance(raw, dict):
+-                raw = orjson.dumps(raw).decode("utf-8")
++                raw = meteorjson.dumps(raw).decode("utf-8")
+             else:
+                 raw = "{}"
+             name = message.get("name")
+@@ -1926,8 +1926,8 @@ class OpenAIServingResponses(OpenAIServingChat):
+     @staticmethod
+     def _error_from_json_response(response: ORJSONResponse) -> dict[str, str]:
+         try:
+-            payload = orjson.loads(response.body)
+-        except (orjson.JSONDecodeError, TypeError, ValueError):
++            payload = meteorjson.loads(response.body)
++        except (meteorjson.JSONDecodeError, TypeError, ValueError):
+             return {"code": "server_error", "message": ""}
+         if isinstance(payload, dict) and isinstance(payload.get("error"), dict):
+             payload = payload["error"]
+@@ -2030,7 +2030,7 @@ class OpenAIServingResponses(OpenAIServingChat):
+             nonlocal sequence_number
+             payload = {"type": event_type, "sequence_number": sequence_number, **fields}
+             sequence_number += 1
+-            return f"event: {event_type}\ndata: {orjson.dumps(payload).decode()}\n\n"
++            return f"event: {event_type}\ndata: {meteorjson.dumps(payload).decode()}\n\n"
+ 
+         def _update_item(item, *, done=False, status="completed"):
+             nonlocal active_item, active_model
+@@ -2285,7 +2285,7 @@ class OpenAIServingResponses(OpenAIServingChat):
+                 if not can_call_tools:
+                     yield event
+                     continue
+-                payload = orjson.loads(event.split("data: ", 1)[1])
++                payload = meteorjson.loads(event.split("data: ", 1)[1])
+                 event_type = payload["type"]
+                 item_type = payload.get("item", {}).get("type")
+                 opens_item = event_type == "response.output_item.added"
+@@ -2307,7 +2307,7 @@ class OpenAIServingResponses(OpenAIServingChat):
+                         for buffered in pending:
+                             if buffered.get("item", {}).get("type") == "message":
+                                 buffered["item"]["phase"] = phase
+-                            yield f"event: {buffered['type']}\ndata: {orjson.dumps(buffered).decode()}\n\n"
++                            yield f"event: {buffered['type']}\ndata: {meteorjson.dumps(buffered).decode()}\n\n"
+                         pending.clear()
+                 else:
+                     yield event
+@@ -2356,7 +2356,7 @@ class OpenAIServingResponses(OpenAIServingChat):
+                     return ""
+                 event_type = payload["type"]
+             sequence_number += 1
+-            return f"event: {event_type}\ndata: {orjson.dumps(payload).decode()}\n\n"
++            return f"event: {event_type}\ndata: {meteorjson.dumps(payload).decode()}\n\n"
+ 
+         initial_response = ResponsesResponse.from_request(
+             request,
+diff --git a/python/sglang/srt/entrypoints/openai/serving_score.py b/python/sglang/srt/entrypoints/openai/serving_score.py
+index a5eb65cfcb..c1602254d2 100644
+--- a/python/sglang/srt/entrypoints/openai/serving_score.py
++++ b/python/sglang/srt/entrypoints/openai/serving_score.py
+@@ -3,7 +3,6 @@ from typing import Union
+ 
+ import torch
+ from fastapi import Request
+-from fastapi.responses import ORJSONResponse
+ 
+ from sglang.srt.entrypoints.openai.protocol import (
+     ErrorResponse,
+@@ -12,6 +11,7 @@ from sglang.srt.entrypoints.openai.protocol import (
+     UsageInfo,
+ )
+ from sglang.srt.entrypoints.openai.serving_base import OpenAIServingBase
++from sglang.srt.utils.json_response import ORJSONResponse
+ 
+ logger = logging.getLogger(__name__)
+ 
+diff --git a/python/sglang/srt/entrypoints/openai/serving_transcription.py b/python/sglang/srt/entrypoints/openai/serving_transcription.py
+index e6d0e3b273..8f2ad5d84c 100644
+--- a/python/sglang/srt/entrypoints/openai/serving_transcription.py
++++ b/python/sglang/srt/entrypoints/openai/serving_transcription.py
+@@ -30,7 +30,7 @@ import uuid
+ from typing import TYPE_CHECKING, AsyncGenerator, List, Optional, Union
+ 
+ from fastapi import Request, WebSocket
+-from fastapi.responses import ORJSONResponse, Response, StreamingResponse
++from fastapi.responses import Response, StreamingResponse
+ 
+ from sglang.srt.entrypoints.openai.audio_chunking import split_audio_energy_aware
+ from sglang.srt.entrypoints.openai.protocol import (
+@@ -56,6 +56,7 @@ from sglang.srt.entrypoints.openai.streaming_asr import (
+ from sglang.srt.entrypoints.openai.transcription_adapters import resolve_adapter
+ from sglang.srt.managers.io_struct import GenerateReqInput
+ from sglang.srt.runtime_context import get_serving
++from sglang.srt.utils.json_response import ORJSONResponse
+ 
+ if TYPE_CHECKING:
+     from sglang.srt.managers.tokenizer_manager import TokenizerManager
+diff --git a/python/sglang/srt/entrypoints/systemone/serving.py b/python/sglang/srt/entrypoints/systemone/serving.py
+index a8834da78a..6101a63770 100644
+--- a/python/sglang/srt/entrypoints/systemone/serving.py
++++ b/python/sglang/srt/entrypoints/systemone/serving.py
+@@ -11,10 +11,9 @@ from io import BytesIO
+ from typing import Any, Dict, Iterator, List, Optional, Tuple
+ from urllib.parse import unquote, urlparse
+ 
+-import orjson
++import meteorjson
+ import pybase64
+ from fastapi import Request
+-from fastapi.responses import ORJSONResponse
+ from PIL import Image
+ 
+ from sglang.srt.entrypoints.openai.serving_decisions import (
+@@ -53,6 +52,7 @@ from sglang.srt.multimodal.media_io import (
+     get_image_bytes,
+ )
+ from sglang.srt.runtime_context import get_schedule
++from sglang.srt.utils.json_response import ORJSONResponse
+ 
+ # Beyond A to Z, every option gets a two-letter label, in this fixed order.
+ _PAIR_LABELS = [a + b for a in string.ascii_uppercase for b in string.ascii_uppercase]
+@@ -557,7 +557,7 @@ def _check_legend(question_id: str, view: QuestionView) -> None:
+     try:
+         # The same encoder and options as the real response.
+         ORJSONResponse(content=response.model_dump())
+-    except orjson.JSONEncodeError as e:
++    except meteorjson.JSONEncodeError as e:
+         raise ValueError(f"a level cannot be returned in the legend: {e}") from e
+ 
+ 
+diff --git a/python/sglang/srt/entrypoints/tool.py b/python/sglang/srt/entrypoints/tool.py
+index bac679c295..9d0aba30b4 100644
+--- a/python/sglang/srt/entrypoints/tool.py
++++ b/python/sglang/srt/entrypoints/tool.py
+@@ -3,7 +3,7 @@ import logging
+ from abc import ABC, abstractmethod
+ from typing import TYPE_CHECKING, Any
+ 
+-import orjson
++import meteorjson
+ 
+ from sglang.srt.entrypoints.search.exa_client import (
+     ExaClient,
+@@ -51,7 +51,7 @@ class HarmonyBrowserTool(Tool):
+             raise ValueError("No browser tool call found")
+ 
+         try:
+-            args = orjson.loads(last_msg.content[0].text)
++            args = meteorjson.loads(last_msg.content[0].text)
+             result_text = await self._dispatch_browser_call(context, recipient, args)
+         except Exception as exc:
+             logger.exception("Browser tool call failed")
+diff --git a/python/sglang/srt/function_call/base_format_detector.py b/python/sglang/srt/function_call/base_format_detector.py
+index 29219a883c..0b5a28ea3d 100644
+--- a/python/sglang/srt/function_call/base_format_detector.py
++++ b/python/sglang/srt/function_call/base_format_detector.py
+@@ -3,7 +3,7 @@ import logging
+ from abc import ABC, abstractmethod
+ from typing import Any, Dict, List, Literal, Optional, Union
+ 
+-import orjson
++import meteorjson
+ from partial_json_parser.core.exceptions import MalformedJSON
+ from partial_json_parser.core.options import Allow
+ 
+@@ -109,7 +109,7 @@ class BaseFormatDetector(ABC):
+         Parses the text in one go. Returns success=True if the format matches, otherwise False.
+         Note that leftover_text here represents "content that this parser will not consume further".
+         """
+-        action = orjson.loads(text)
++        action = meteorjson.loads(text)
+         return StreamingParseResult(calls=self.parse_base_json(action, tools))
+ 
+     def _ends_with_partial_token(self, buffer: str, bot_token: str) -> int:
+diff --git a/python/sglang/srt/function_call/cohere_command4_detector.py b/python/sglang/srt/function_call/cohere_command4_detector.py
+index 079ecababd..04db6500e9 100644
+--- a/python/sglang/srt/function_call/cohere_command4_detector.py
++++ b/python/sglang/srt/function_call/cohere_command4_detector.py
+@@ -2,7 +2,7 @@ import json
+ import logging
+ from typing import List
+ 
+-import orjson
++import meteorjson
+ from partial_json_parser.core.exceptions import MalformedJSON
+ from partial_json_parser.core.options import Allow
+ 
+@@ -69,8 +69,8 @@ class CohereCommand4Detector(BaseFormatDetector):
+         # truncated before ``<|END_ACTION|>``.
+         arr = None
+         try:
+-            arr = orjson.loads(body)
+-        except (orjson.JSONDecodeError, TypeError, ValueError):
++            arr = meteorjson.loads(body)
++        except (meteorjson.JSONDecodeError, TypeError, ValueError):
+             try:
+                 arr, _ = _partial_json_loads(body, Allow.ALL)
+             except (MalformedJSON, json.JSONDecodeError, ValueError) as e:
+diff --git a/python/sglang/srt/function_call/iquest_q1_detector.py b/python/sglang/srt/function_call/iquest_q1_detector.py
+index 2e13dff2dd..8e541d46d6 100644
+--- a/python/sglang/srt/function_call/iquest_q1_detector.py
++++ b/python/sglang/srt/function_call/iquest_q1_detector.py
+@@ -1,4 +1,4 @@
+-import orjson
++import meteorjson
+ 
+ from sglang.srt.entrypoints.openai.protocol import ToolChoice
+ from sglang.srt.function_call.core_types import StreamingParseResult, ToolCallItem
+@@ -143,7 +143,7 @@ class IQuestQ1JsonToolParser(JsonArrayParser):
+         return True
+ 
+     def detect_and_parse(self, text, tools):
+-        value = orjson.loads(text)
++        value = meteorjson.loads(text)
+         if self.tool_name is not None:
+             if not isinstance(value, dict):
+                 raise ValueError("Named tool arguments must be a JSON object.")
+diff --git a/python/sglang/srt/function_call/utils.py b/python/sglang/srt/function_call/utils.py
+index 29aa90b807..eb902b706e 100644
+--- a/python/sglang/srt/function_call/utils.py
++++ b/python/sglang/srt/function_call/utils.py
+@@ -8,7 +8,7 @@ from json import JSONDecodeError, JSONDecoder
+ from json.decoder import WHITESPACE
+ from typing import Any, Dict, Iterable, List, Literal, Optional, Tuple, Union
+ 
+-import orjson
++import meteorjson
+ import partial_json_parser
+ from jsonschema import Draft202012Validator
+ from partial_json_parser.core.options import Allow
+@@ -253,7 +253,7 @@ def _partial_json_loads(input_str: str, flags: Allow) -> Tuple[Any, int]:
+ 
+ def _is_complete_json(input_str: str) -> bool:
+     try:
+-        orjson.loads(input_str)
++        meteorjson.loads(input_str)
+         return True
+     except JSONDecodeError:
+         return False
+diff --git a/python/sglang/srt/mem_cache/storage/hf3fs/mini_3fs_metadata_server.py b/python/sglang/srt/mem_cache/storage/hf3fs/mini_3fs_metadata_server.py
+index a2ef432243..bdff873a8f 100644
+--- a/python/sglang/srt/mem_cache/storage/hf3fs/mini_3fs_metadata_server.py
++++ b/python/sglang/srt/mem_cache/storage/hf3fs/mini_3fs_metadata_server.py
+@@ -7,15 +7,15 @@ from collections import OrderedDict
+ from pathlib import Path
+ from typing import Dict, List, Optional, Tuple
+ 
+-import orjson
++import meteorjson
+ import requests
+ from fastapi import FastAPI, HTTPException, Request, Response
+-from fastapi.responses import ORJSONResponse
+ from requests.adapters import HTTPAdapter
+ from urllib3.util.retry import Retry
+ 
+ from sglang.srt.mem_cache.hicache_storage import PoolName
+ from sglang.srt.mem_cache.storage.hf3fs.storage_hf3fs import Hf3fsMetadataInterface
++from sglang.srt.utils.json_response import ORJSONResponse
+ 
+ # --- Configuration ---
+ logging.basicConfig(
+@@ -228,9 +228,9 @@ class Hf3fsMetadataServer:
+         return self.state.ranks[key]
+ 
+     async def _read_json(self, request: Request) -> dict:
+-        """Parse request JSON using orjson if available."""
++        """Parse request JSON with meteorjson."""
+         body = await request.body()
+-        return orjson.loads(body)
++        return meteorjson.loads(body)
+ 
+     def _json_response(self, content: dict):
+         """Return ORJSONResponse when available to bypass jsonable_encoder."""
+@@ -356,13 +356,13 @@ class Hf3fsGlobalMetadataClient(Hf3fsMetadataInterface):
+         try:
+             url = f"{self.base_url}/{endpoint}"
+             headers = {"Content-Type": "application/json"}
+-            payload = orjson.dumps(json_data)  # type: ignore[union-attr]
++            payload = meteorjson.dumps(json_data)  # type: ignore[union-attr]
+             response = self._session.post(url, data=payload, headers=headers)
+             response.raise_for_status()
+ 
+             if response.status_code == 204 or not response.content:
+                 return {}
+-            return orjson.loads(response.content)  # type: ignore[union-attr]
++            return meteorjson.loads(response.content)  # type: ignore[union-attr]
+         except requests.exceptions.RequestException as e:
+             logging.error(f"Failed to POST to {endpoint} after retries: {e}")
+             raise RuntimeError(f"Failed to connect to metadata server: {e}") from e
+diff --git a/python/sglang/srt/models/unlimited_ocr_v2_support/chat.py b/python/sglang/srt/models/unlimited_ocr_v2_support/chat.py
+index b825e88598..2095128812 100644
+--- a/python/sglang/srt/models/unlimited_ocr_v2_support/chat.py
++++ b/python/sglang/srt/models/unlimited_ocr_v2_support/chat.py
+@@ -15,9 +15,9 @@ import uuid
+ from http import HTTPStatus
+ from typing import TYPE_CHECKING, Callable, Optional
+ 
++import meteorjson
+ import msgspec
+-import orjson
+-from fastapi.responses import ORJSONResponse, StreamingResponse
++from fastapi.responses import StreamingResponse
+ 
+ from sglang.srt.configs.model_config import UNLIMITED_OCR_V2_ARCH
+ from sglang.srt.configs.unlimited_ocr import merge_mm_processor_kwargs
+@@ -42,6 +42,7 @@ from sglang.srt.models.unlimited_ocr_v2_support import (
+ from sglang.srt.models.unlimited_ocr_v2_support import document_reuse as uocr_doc_reuse
+ from sglang.srt.models.unlimited_ocr_v2_support import document_split as doc_split
+ from sglang.srt.runtime_context import get_mm, get_serving
++from sglang.srt.utils.json_response import ORJSONResponse
+ 
+ if TYPE_CHECKING:
+     from sglang.srt.entrypoints.openai.serving_chat import OpenAIServingChat
+@@ -66,8 +67,8 @@ def _is_doc_split_context_error(response) -> bool:
+     if not isinstance(response, ORJSONResponse) or response.status_code != 400:
+         return False
+     try:
+-        message = orjson.loads(response.body).get("message", "")
+-    except orjson.JSONDecodeError:
++        message = meteorjson.loads(response.body).get("message", "")
++    except meteorjson.JSONDecodeError:
+         return False
+     return _is_context_error_message(message)
+ 
+diff --git a/python/sglang/srt/rust_server/server.py b/python/sglang/srt/rust_server/server.py
+index 09d44de4b4..8ff62db3ff 100644
+--- a/python/sglang/srt/rust_server/server.py
++++ b/python/sglang/srt/rust_server/server.py
+@@ -23,8 +23,8 @@ from array import array
+ from types import ModuleType
+ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+ 
++import meteorjson
+ import msgspec
+-import orjson
+ import psutil
+ 
+ from sglang.srt.disaggregation.kv_events import select_kv_publisher_dp_rank
+@@ -1239,17 +1239,17 @@ class RustServer:
+ 
+     def _customized_info_json(self, customized_info: Optional[dict]) -> bytes:
+         """The batch's customized_info as the JSON text Python's responses
+-        carry it in (orjson, with `dumps_json`'s options), a value orjson has
++        carry it in (meteorjson, with `dumps_json`'s options), a value it has
+         no form for as its `str`; empty when there is none. A batch even that
+         cannot encode (say, an int past 64 bits) goes without it, logged, so a
+         model's values never fail the scheduler step."""
+         if not customized_info:
+             return b""
+         try:
+-            return orjson.dumps(
++            return meteorjson.dumps(
+                 customized_info, option=ORJSON_RESPONSE_OPTIONS, default=str
+             )
+-        except orjson.JSONEncodeError as error:
++        except meteorjson.JSONEncodeError as error:
+             self._dropped_customized_info += 1
+             count = self._dropped_customized_info
+             if count & (count - 1) == 0:
+diff --git a/python/sglang/srt/sampling/custom_logit_processor.py b/python/sglang/srt/sampling/custom_logit_processor.py
+index 03f500673e..87ed1f5b4b 100644
+--- a/python/sglang/srt/sampling/custom_logit_processor.py
++++ b/python/sglang/srt/sampling/custom_logit_processor.py
+@@ -5,8 +5,8 @@ from functools import lru_cache
+ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set
+ 
+ import dill
++import meteorjson
+ import msgspec
+-import orjson
+ import torch
+ 
+ from sglang.srt.models.unlimited_ocr_v2_support.window_params import KEY_LOOKAHEAD
+@@ -24,7 +24,7 @@ def _cache_from_str(json_str: str):
+     """
+     if json_str == UOCR_PAGE_GUARD_PROCESSOR:
+         return DeepseekOCRNoRepeatNGramLogitProcessor
+-    data = orjson.loads(json_str)
++    data = meteorjson.loads(json_str)
+     return dill.loads(bytes.fromhex(data["callable"]))
+ 
+ 
+diff --git a/python/sglang/srt/utils/auth.py b/python/sglang/srt/utils/auth.py
+index 937b27b662..4f73f328d0 100644
+--- a/python/sglang/srt/utils/auth.py
++++ b/python/sglang/srt/utils/auth.py
+@@ -197,9 +197,10 @@ def decide_request_auth(
+ def add_api_key_middleware(app, *, get_keys: Callable[[], tuple]):
+     """Enforce the endpoint auth levels; `get_keys` returns `(api_key, admin_api_key)` per request."""
+     # Import lazily so `decide_request_auth()` can be unit-tested without FastAPI installed.
+-    from fastapi.responses import ORJSONResponse
+     from starlette.datastructures import Headers
+ 
++    from sglang.srt.utils.json_response import ORJSONResponse
++
+     class _ApiKeyASGIMiddleware:
+         """ASGI-native middleware to preserve client disconnect events."""
+ 
+diff --git a/python/sglang/srt/utils/common.py b/python/sglang/srt/utils/common.py
+index 44847d5f69..6b787311af 100644
+--- a/python/sglang/srt/utils/common.py
++++ b/python/sglang/srt/utils/common.py
+@@ -55,8 +55,8 @@ from typing import (
+ from unittest import SkipTest
+ from unittest.case import _ShouldStop
+ 
++import meteorjson
+ import numpy as np
+-import orjson
+ import torch
+ from packaging import version as pkg_version
+ from torch.utils._contextlib import _DecoratorContextManager
+@@ -477,9 +477,9 @@ class BumpAllocator:
+ 
+ def load_json_config(data: str):
+     try:
+-        return orjson.loads(data)
++        return meteorjson.loads(data)
+     except JSONDecodeError:
+-        return orjson.loads(Path(data).read_text())
++        return meteorjson.loads(Path(data).read_text())
+ 
+ 
+ def dispose_tensor(x: torch.Tensor):
+diff --git a/python/sglang/srt/utils/json_response.py b/python/sglang/srt/utils/json_response.py
+index 398fdc9652..e15003323d 100644
+--- a/python/sglang/srt/utils/json_response.py
++++ b/python/sglang/srt/utils/json_response.py
+@@ -1,31 +1,55 @@
+ """Utilities for JSON serialization in HTTP responses."""
+ 
++import importlib
+ from typing import Any
+ 
+-import orjson
+-from fastapi.responses import Response
++import meteorjson
++from fastapi.responses import JSONResponse, Response
+ from pydantic import BaseModel
+ 
++# JSON goes through meteorjson, Trail of Bits' fork of orjson with the same API.
++# orjson up to at least 3.13.0 has unpatched heap overflows in `dumps` and a
++# key-cache flaw that can forge what `loads` returns (CVE-2026-120505 and
++# others), with no fixed release.
++#
+ # Keep response serialization behavior consistent across endpoints:
+ # - Support non-string dictionary keys used in some metadata payloads.
+ # - Support numpy scalars/arrays without pre-conversion.
+-ORJSON_RESPONSE_OPTIONS = orjson.OPT_NON_STR_KEYS | orjson.OPT_SERIALIZE_NUMPY
++ORJSON_RESPONSE_OPTIONS = meteorjson.OPT_NON_STR_KEYS | meteorjson.OPT_SERIALIZE_NUMPY
+ 
+ 
+ def dumps_json(content: Any) -> bytes:
+     """Serialize content to JSON bytes using SGLang's ORJSON options."""
+-    return orjson.dumps(content, option=ORJSON_RESPONSE_OPTIONS)
++    return meteorjson.dumps(content, option=ORJSON_RESPONSE_OPTIONS)
+ 
+ 
+-class SGLangORJSONResponse(Response):
+-    """ORJSON response with SGLang-specific serialization options."""
+-
+-    media_type = "application/json"
++class ORJSONResponse(JSONResponse):
++    """Stands in for ``fastapi.responses.ORJSONResponse``, which renders with orjson."""
+ 
+     def render(self, content: Any) -> bytes:
+         return dumps_json(content)
+ 
+ 
++def orjson_import_is_safe() -> bool:
++    """Whether a library's own ``import orjson`` stays off the vulnerable orjson.
++
++    True when orjson is not installed, or when the ``meteorjson[orjson]`` extra
++    redirects that import to meteorjson. False for the real orjson, and for an
++    install or redirect that fails part-way. A library that imports orjson
++    itself (Gradio does) renders with whatever this import returns.
++    """
++    try:
++        module = importlib.import_module("orjson")
++    except ModuleNotFoundError as error:
++        return error.name == "orjson"
++    except ImportError:
++        return False
++    return module is meteorjson
++
++
++SGLangORJSONResponse = ORJSONResponse
++
++
+ def orjson_response(content: Any, status_code: int = 200) -> Response:
+     """Create a JSON response with stable ORJSON serialization options."""
+     return SGLangORJSONResponse(content=content, status_code=status_code)
+diff --git a/python/sglang/srt/utils/log_utils.py b/python/sglang/srt/utils/log_utils.py
+index e09c4f9333..2007d2fbc3 100644
+--- a/python/sglang/srt/utils/log_utils.py
++++ b/python/sglang/srt/utils/log_utils.py
+@@ -13,7 +13,7 @@ from logging.handlers import TimedRotatingFileHandler
+ from multiprocessing import parent_process
+ from typing import List, Optional, Union
+ 
+-import orjson
++import meteorjson
+ import torch
+ import torch.distributed as dist
+ 
+@@ -231,7 +231,7 @@ def configure_logger(server_args, prefix: str = ""):
+                 f"{SGLANG_LOGGING_CONFIG_PATH} but it does not exist!"
+             )
+         with open(SGLANG_LOGGING_CONFIG_PATH, encoding="utf-8") as file:
+-            custom_config = orjson.loads(file.read())
++            custom_config = meteorjson.loads(file.read())
+         logging.config.dictConfig(custom_config)
+         return
+     maybe_ms = ".%(msecs)03d" if envs.SGLANG_LOG_MS.get() else ""
+diff --git a/test/registered/unit/entrypoints/openai/test_serving_responses.py b/test/registered/unit/entrypoints/openai/test_serving_responses.py
+index 5dae50acbe..477b25a470 100644
+--- a/test/registered/unit/entrypoints/openai/test_serving_responses.py
++++ b/test/registered/unit/entrypoints/openai/test_serving_responses.py
+@@ -7,9 +7,8 @@ from contextlib import asynccontextmanager
+ from types import SimpleNamespace
+ from unittest.mock import AsyncMock, Mock, patch
+ 
+-import orjson
++import meteorjson
+ import pytest
+-from fastapi.responses import ORJSONResponse
+ from openai.types.responses import (
+     ResponseOutputMessage,
+     ResponseOutputText,
+@@ -28,6 +27,7 @@ from utils import (
+ from xgrammar import Grammar
+ from xgrammar.testing import _is_grammar_accept_string
+ 
++from sglang.srt.utils.json_response import ORJSONResponse
+ from sglang.srt.entrypoints.context import (
+     HarmonyContext,
+     SimpleContext,
+@@ -849,7 +849,7 @@ class ResponseTemplateRequiredToolTestCase(CustomTestCase):
+                 )
+                 call = response["output"][1]
+                 self.assertEqual(call["name"], "get_weather")
+-                self.assertEqual(orjson.loads(call["arguments"]), {"city": "Paris"})
++                self.assertEqual(meteorjson.loads(call["arguments"]), {"city": "Paris"})
+ 
+     def test_json_text_format_with_auto_tools_stays_message(self):
+         """A JSON text format with automatic tools must return the JSON intact;
+@@ -928,7 +928,7 @@ class ResponseTemplateRequiredToolTestCase(CustomTestCase):
+                     ["reasoning", "function_call"],
+                 )
+                 call = response["output"][1]
+-                self.assertEqual(orjson.loads(call["arguments"]), {"city": "Paris"})
++                self.assertEqual(meteorjson.loads(call["arguments"]), {"city": "Paris"})
+ 
+     def test_automatic_call_needs_a_grammar_from_the_message_start(self):
+         """A single automatic call must not go unenforced when output may skip the
+@@ -1029,7 +1029,7 @@ class ResponseTemplateRequiredToolTestCase(CustomTestCase):
+         call instead of the answer stays a call."""
+         reasoning = "<think>Check the forecast.</think>"
+         markup = self._CALL.removeprefix(reasoning)
+-        payload = orjson.dumps({"note": markup}).decode()
++        payload = meteorjson.dumps({"note": markup}).decode()
+         call = self._output(self._CALL, matched=7)
+         text_answer = "A call looks like " + markup.removesuffix("</call>") + "."
+         for answer, response_format, reasoning_parsers in (
+@@ -1474,7 +1474,7 @@ class OutputItemsTestCase(CustomTestCase):
+ 
+     def test_required_tool_choice_skips_json_fallback_for_native_parser(self):
+         """muse reports parses_required_natively, so required output must not
+-        be pushed through the orjson JSON-array fallback (mirrors chat)."""
++        be pushed through the meteorjson JSON-array fallback (mirrors chat)."""
+         serving = self.serving
+         serving.tool_call_parser = "muse"
+         request = ResponsesRequest(
+@@ -1592,7 +1592,7 @@ class InklingOutputItemsTestCase(CustomTestCase):
+         summary = []
+         for item in items:
+             if item["type"] == "function_call":
+-                summary.append((item["name"], orjson.loads(item["arguments"])))
++                summary.append((item["name"], meteorjson.loads(item["arguments"])))
+             else:
+                 summary.append((item["type"], item["content"][0]["text"]))
+         return summary
+@@ -2071,7 +2071,7 @@ class CancelIdempotencyTestCase(CustomTestCase):
+ 
+ class StreamingLogprobsRejectionTestCase(CustomTestCase):
+     def test_stream_with_logprobs_include_rejected(self):
+-        import orjson
++        import meteorjson
+ 
+         serving = make_serving()
+         request = ResponsesRequest(
+@@ -2083,7 +2083,7 @@ class StreamingLogprobsRejectionTestCase(CustomTestCase):
+         )
+         result = asyncio.run(serving.create_responses(request))
+         self.assertEqual(result.status_code, 400)
+-        body = orjson.loads(result.body)
++        body = meteorjson.loads(result.body)
+         self.assertIn("streaming mode", body["error"]["message"])
+ 
+ STORE_DISABLED_MESSAGE = (
+@@ -2160,7 +2160,7 @@ async def create_response_result(serving, request):
+ 
+ def assert_response_error(response, param, message=STORE_DISABLED_MESSAGE, status=400):
+     assert response.status_code == status
+-    assert orjson.loads(response.body) == {
++    assert meteorjson.loads(response.body) == {
+         "error": {
+             "message": message,
+             "type": "invalid_request_error",
+@@ -2476,7 +2476,7 @@ def test_pd_builtin_tool_admission(response_serving):
+     request = ResponsesRequest(model="x", input="hi", tools=[{"type": "web_search"}])
+     result = asyncio.run(serving.create_responses(request))
+     assert result.status_code == 400
+-    assert orjson.loads(result.body)["error"]["param"] == "tools"
++    assert meteorjson.loads(result.body)["error"]["param"] == "tools"
+     serving.tool_server.get_tool_session.assert_not_called()
+     serving.tokenizer_manager.generate_request.assert_not_called()
+ 
+diff --git a/test/registered/unit/models/unlimited_ocr_v2/test_document_split.py b/test/registered/unit/models/unlimited_ocr_v2/test_document_split.py
+index 6fbfbd8504..6e2b2a977c 100644
+--- a/test/registered/unit/models/unlimited_ocr_v2/test_document_split.py
++++ b/test/registered/unit/models/unlimited_ocr_v2/test_document_split.py
+@@ -6,8 +6,6 @@ import json
+ import unittest
+ from types import SimpleNamespace
+ 
+-from fastapi.responses import ORJSONResponse
+-
+ from sglang.srt.configs.unlimited_ocr_v2 import UocrDocumentConfig
+ from sglang.srt.entrypoints.openai.protocol import (
+     ChatCompletionRequest,
+@@ -24,6 +22,7 @@ from sglang.srt.models.unlimited_ocr_v2_support.retained_window import (
+ )
+ from sglang.srt.parser.conversation import generate_chat_conv
+ from sglang.srt.runtime_context import get_context
++from sglang.srt.utils.json_response import ORJSONResponse
+ from sglang.test.ci.ci_register import register_cpu_ci
+ from sglang.test.test_utils import CustomTestCase
+ 
+diff --git a/test/registered/unit/multimodal/rust/shared/test_rust_server_extension.py b/test/registered/unit/multimodal/rust/shared/test_rust_server_extension.py
+index 500851cc98..6b689cf2a0 100644
+--- a/test/registered/unit/multimodal/rust/shared/test_rust_server_extension.py
++++ b/test/registered/unit/multimodal/rust/shared/test_rust_server_extension.py
+@@ -1224,9 +1224,9 @@ class TestRustServerExtension(CustomTestCase):
+     def test_customized_info_goes_out_as_python_responses_render_it(self):
+         """The egress sends customized_info as the JSON Python's responses
+         render: numpy values as lists (float32 at its own precision), NaN as
+-        null, non-string keys as strings; a value orjson has no form for (bytes,
+-        which fail a Python response) as its `str`. Even a batch orjson cannot
+-        encode goes out, without its customized_info."""
++        null, non-string keys as strings; a value meteorjson has no form for
++        (bytes, which fail a Python response) as its `str`. Even a batch
++        meteorjson cannot encode goes out, without its customized_info."""
+         import msgspec
+         import numpy as np
+ 
+diff --git a/test/registered/unit/utils/test_json_response.py b/test/registered/unit/utils/test_json_response.py
+index e3a19cc2f1..d7b0478bca 100644
+--- a/test/registered/unit/utils/test_json_response.py
++++ b/test/registered/unit/utils/test_json_response.py
+@@ -1,7 +1,10 @@
++import sys
++import types
+ import unittest
++from unittest import mock
+ 
++import meteorjson
+ import numpy as np
+-import orjson
+ from fastapi.encoders import jsonable_encoder
+ from fastapi.responses import JSONResponse
+ 
+@@ -15,10 +18,13 @@ from sglang.srt.entrypoints.openai.protocol import (
+     TopLogprob,
+     UsageInfo,
+ )
++from sglang.srt.utils import json_response
+ from sglang.srt.utils.json_response import (
++    ORJSONResponse,
+     SGLangORJSONResponse,
+     dumps_json,
+     model_json_response,
++    orjson_import_is_safe,
+     orjson_response,
+ )
+ from sglang.test.ci.ci_register import register_cpu_ci
+@@ -34,7 +40,7 @@ class TestJSONResponseUtils(unittest.TestCase):
+             "pos_inf": float("inf"),
+             "nan": float("nan"),
+         }
+-        parsed = orjson.loads(dumps_json(payload))
++        parsed = meteorjson.loads(dumps_json(payload))
+ 
+         self.assertIsNone(parsed["neg_inf"])
+         self.assertIsNone(parsed["pos_inf"])
+@@ -45,14 +51,14 @@ class TestJSONResponseUtils(unittest.TestCase):
+             1: np.array([1, 2, 3], dtype=np.int64),
+             "scalar": np.float32(1.5),
+         }
+-        parsed = orjson.loads(dumps_json(payload))
++        parsed = meteorjson.loads(dumps_json(payload))
+ 
+         self.assertEqual(parsed["1"], [1, 2, 3])
+         self.assertAlmostEqual(parsed["scalar"], 1.5)
+ 
+     def test_orjson_response_uses_expected_media_type(self):
+         response = orjson_response({"value": float("-inf")}, status_code=201)
+-        parsed = orjson.loads(response.body)
++        parsed = meteorjson.loads(response.body)
+ 
+         self.assertEqual(response.status_code, 201)
+         self.assertEqual(response.media_type, "application/json")
+@@ -60,10 +66,55 @@ class TestJSONResponseUtils(unittest.TestCase):
+ 
+     def test_sglang_orjson_response_serializes_with_shared_options(self):
+         response = SGLangORJSONResponse(content={"value": float("-inf")})
+-        parsed = orjson.loads(response.body)
++        parsed = meteorjson.loads(response.body)
+ 
+         self.assertIsNone(parsed["value"])
+ 
++    def test_orjson_response_renders_through_meteorjson(self):
++        """The stand-in for FastAPI's ORJSONResponse, which calls orjson."""
++        with mock.patch.object(
++            json_response, "dumps_json", wraps=json_response.dumps_json
++        ) as dumps:
++            response = ORJSONResponse(
++                content={1: np.float32(1.5), "value": float("-inf")}, status_code=400
++            )
++
++        dumps.assert_called_once()
++        self.assertIsInstance(response, JSONResponse)
++        self.assertEqual(response.status_code, 400)
++        self.assertEqual(response.media_type, "application/json")
++        self.assertEqual(meteorjson.loads(response.body), {"1": 1.5, "value": None})
++
++
++class TestOrjsonImportIsSafe(unittest.TestCase):
++    """What another library's ``import orjson`` would get in this process."""
++
++    def test_safe_when_orjson_is_not_installed(self):
++        with mock.patch.dict(sys.modules, {"orjson": None}):
++            self.assertTrue(orjson_import_is_safe())
++
++    def test_safe_when_the_extra_redirects_it_to_meteorjson(self):
++        with mock.patch.dict(sys.modules, {"orjson": meteorjson}):
++            self.assertTrue(orjson_import_is_safe())
++
++    def test_unsafe_when_it_loads_the_real_orjson(self):
++        with mock.patch.dict(sys.modules, {"orjson": types.ModuleType("orjson")}):
++            self.assertFalse(orjson_import_is_safe())
++
++    def test_unsafe_when_the_install_fails_part_way(self):
++        """A redirect whose meteorjson is missing, or a broken orjson build."""
++        for error in (
++            ModuleNotFoundError("No module named 'meteorjson'", name="meteorjson"),
++            ImportError("orjson.so: undefined symbol"),
++        ):
++            with (
++                self.subTest(error=error),
++                mock.patch.object(
++                    json_response.importlib, "import_module", side_effect=error
++                ),
++            ):
++                self.assertFalse(orjson_import_is_safe())
++
+ 
+ def _chat_response_with_top_logprobs(logprob: float) -> ChatCompletionResponse:
+     top = [
+@@ -108,18 +159,18 @@ class TestModelJSONResponse(unittest.TestCase):
+ 
+         self.assertEqual(rendered.status_code, 200)
+         self.assertEqual(rendered.media_type, "application/json")
+-        self.assertEqual(orjson.loads(rendered.body), orjson.loads(expected))
++        self.assertEqual(meteorjson.loads(rendered.body), meteorjson.loads(expected))
+ 
+     def test_keeps_the_response_model_serializer(self):
+         """The response's wrap serializer must still drop an unset `sglext`."""
+         rendered = model_json_response(_chat_response_with_top_logprobs(-3.5))
+ 
+-        self.assertNotIn("sglext", orjson.loads(rendered.body))
++        self.assertNotIn("sglext", meteorjson.loads(rendered.body))
+ 
+     def test_applies_field_aliases_like_fastapi(self):
+         schema = JsonSchemaResponseFormat(name="s", schema={"type": "object"})
+ 
+-        parsed = orjson.loads(model_json_response(schema).body)
++        parsed = meteorjson.loads(model_json_response(schema).body)
+ 
+         self.assertEqual(parsed, jsonable_encoder(schema))
+         self.assertEqual(parsed["schema"], {"type": "object"})
+@@ -127,7 +178,7 @@ class TestModelJSONResponse(unittest.TestCase):
+     def test_maps_non_finite_logprobs_to_null(self):
+         response = _chat_response_with_top_logprobs(float("-inf"))
+ 
+-        parsed = orjson.loads(model_json_response(response).body)
++        parsed = meteorjson.loads(model_json_response(response).body)
+ 
+         choice = parsed["choices"][0]
+         self.assertIsNone(
+-- 
+2.50.1 (Apple Git-155)
+
