@@ -233,6 +233,9 @@ def _():
         "tokenizer workers": NS(model_path="x", tokenizer_worker_num=2,
                                 **{**base, "trust_remote_code": False}),
         "tracing": NS(model_path="x", enable_trace=True, **{**base, "trust_remote_code": False}),
+        "multi-item scoring": NS(model_path="x", enable_mis=True, **plain),
+        "LoRA": NS(model_path="x", enable_lora=True, **plain),
+        "LoRA paths": NS(model_path="x", lora_paths=["a=/tmp/a"], **plain),
         "--quantization awq": NS(model_path="x", quantization="awq", **plain),
         "--quantization modelopt_fp4": NS(model_path="x", quantization="modelopt_fp4", **plain),
         "draft quantization": NS(model_path="x", speculative_draft_model_quantization="w8a8_int8",
@@ -298,6 +301,39 @@ def _():
             del os.environ[var]
     check_environment()
     assert os.environ["FLASHINFER_NO_DOWNLOAD"] == "1"
+
+
+@check("policy reads real ServerArgs fields")
+def _():
+    # The policy reads settings by name with a default; a name ServerArgs does
+    # not have would make its check pass silently.
+    import inspect
+    import re
+    import sglang.srt.dsmlang_policy as pol
+    from sglang.srt.server_args import ServerArgs
+    names = sorted(set(re.findall(r'\bget\("(\w+)"', inspect.getsource(pol.check_server_args))))
+    assert len(names) >= 10, names
+    args = ServerArgs(model_path="x")
+    missing = [n for n in names if not hasattr(args, n)]
+    assert not missing, f"ServerArgs has no field(s) {missing}"
+    return f"{len(names)} fields: {', '.join(names)}"
+
+
+@check("client tokens: input_ids checked, input_embeds refused")
+def _():
+    import inspect
+    from sglang.srt.managers.tokenizer_manager import TokenizerManager as TM
+    TM._dsmlang_check_input_ids([0, 5, 99], 100)
+    for bad in ([100], [-1], [1, 2**31], [1.0], [[1]], "12"):
+        try:
+            TM._dsmlang_check_input_ids(bad, 100)
+            raise AssertionError(f"accepted {bad!r}")
+        except ValueError:
+            pass
+    src = inspect.getsource(TM._tokenize_one_request)
+    assert 'raise ValueError("input_embeds is not supported by dsmlang.")' in src
+    assert "self._dsmlang_check_input_ids(input_ids, self.model_config.vocab_size)" in src
+    return "out-of-vocabulary, negative and non-integer ids refused"
 
 
 @check("client media: inline only by default")

@@ -14,7 +14,9 @@ by, or sponsored by the SGLang project or by Qwen.
 - pickle removed from inter-process messages: they are always msgpack, and
   the few pickled fields inside them go through a restricted unpickler;
 - no serialized custom logit processors (dill), no gRPC server, no Rust HTTP
-  server, no prefill/decode disaggregation, no audio endpoints;
+  server, no prefill/decode disaggregation, no audio endpoints, no LoRA, no
+  multi-item scoring, no client `input_embeds`; client `input_ids` are checked
+  against the vocabulary;
 - `--trust-remote-code` allowed only for a local Qwen4 checkpoint whose
   Python files match the reviewed versions byte for byte;
 - model implementations and multimodal processors reduced to Qwen4 and the

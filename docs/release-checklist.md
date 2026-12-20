@@ -7,13 +7,13 @@
 | 項目 | 狀態 |
 |---|---|
 | 打包流程（`overlay/build.sh`） | ✅ 從 PyPI 上的 sglang 1.0.0 wheel 一路跑到 repack，每一步失敗就停 |
-| wheel | `dsmlang-1.0.0-cp312-cp312-manylinux_2_34_x86_64.whl`，**15.7 MB**（遠低於 PyPI 單檔 100 MB 的上限），sha256 `f37986e8…af11`，`twine check` 通過 |
+| wheel | `dsmlang-1.0.0-cp312-cp312-manylinux_2_34_x86_64.whl`，**15.7 MB**（遠低於 PyPI 單檔 100 MB 的上限），sha256 `0eaba834…33ec`，`twine check` 通過 |
 | 內容 | Qwen4 回補 17 個 patch + orjson→meteorjson（#57401）+ GPU 驗證找到的修正（0019）共 19 個 patch、pickle IPC 移除、啟動政策、4 個 Rust .so 刪除、模型只留 Qwen 系列 13 個 architecture、**權重只支援 BF16 / FP8**（量化 registry 只剩 `fp8`）、依賴 135 個（含傳遞依賴） |
 | 靜態檢查 | ✅ 0 項（啟動路徑 1,346 個模組） |
-| Linux x86_64 容器 smoke test（無 GPU） | ✅ **34/34**：用 hash 鎖定的依賴安裝、`uv pip check` 通過、所有啟動模組可以 import、模型與 processor registry 載入、Qwen4 config / parser、IPC 拒絕非允許清單的型別、`sglang serve` 的 CLI 確實會執行政策檢查（3 種情境實測拒絕啟動） |
+| Linux x86_64 容器 smoke test（無 GPU） | ✅ **36/36**：用 hash 鎖定的依賴安裝、`uv pip check` 通過、所有啟動模組可以 import、模型與 processor registry 載入、Qwen4 config / parser、IPC 拒絕非允許清單的型別、`sglang serve` 的 CLI 確實會執行政策檢查（3 種情境實測拒絕啟動） |
 | OSV | ✅ **0 筆**：Python 依賴 135 個、Rust crate 6 個（orjson 已由 meteorjson 取代，見 §1.1） |
 | SBOM | ✅ CycloneDX 1.5，wheel 內一份、release 用一份，都通過 schema 驗證 |
-| Sonatype | ❌ 還沒跑（需要 `SONATYPE_GUIDE_TOKEN`） |
+| Sonatype | ✅ 21 筆已知漏洞（9 個套件）逐筆研判後全部列入 `overlay/sonatype-waivers.json`，0 筆未豁免（release 模式本機 build，2026-12-20） |
 | GPU（H200，FP8） | ✅ **FP8 與 FP8+MTP 各 20/20**（2026-12-20，Vast.ai 1×H200）：找到並修正 patch 0011 回補遺漏的 `NameError`（patch 0019）；BF16 依決定不驗。見 §1.2 |
 
 產出在 `build/1.0.0/`。
@@ -57,7 +57,13 @@
 
 ### 1.3 其他
 
-- [ ] Sonatype：設定 `SONATYPE_GUIDE_TOKEN` 後重跑 `build.sh`，triage 結果。
+- [x] Sonatype（2026-12-20）：第一次跑出 21 筆 OSV 沒有的漏洞，逐筆研判：
+  - **修正（2）：** CVE-2026-149106 超出詞表的 `input_ids` 讓 CUDA assert 打掛整個 server（預設可觸發，上游 #31908 未合併）→ overlay §6d 在 tokenizer manager 檢查範圍；CVE-2026-149693 畸形 `input_embeds` → 一律拒絕 `input_embeds`。
+  - **啟動時拒絕功能（2）：** CVE-2026-149140 → 拒絕 `--enable-mis`；CVE-2026-10300 → 拒絕 `--enable-lora` / `--lora-paths`。
+  - **不適用（12）：** sglang 7301 / 7304（`multimodal_gen` 已刪）、60455（實為 Modular MAX）、150648（Mori PD 分離，已拒絕）；torch 5 筆（2.6 時期提報，相關函式 dsmlang 都沒呼叫）；loguru（0.5.3 已修）；transformers（只影響 `transformers serve`）；setuptools（只影響打包）。
+  - **接受（5）：** tokenizers 85670（需惡意 `tokenizer.json`，由營運者控制；修正只在 1.0.0，transformers 5.x 不能用）；tilelang 87083（需能寫入 kernel 快取，0.1.15 已修但上游鎖 0.1.12）；httpx 2 筆、pillow 1 筆（維護者判斷可接受）。
+  - gate 改為讀取豁免清單：每筆精確對應套件版本與 CVE 並附理由；未列入的照樣擋下，NOT-RETURNED 不可豁免，不再被回報的豁免會標示為 stale。
+  - 另加 smoke check 確認 `check_server_args` 讀的欄位在真正的 `ServerArgs` 上都存在（避免欄位名錯誤時檢查靜默通過）。
 - [x] remote code 人工審查（2026-12-20）：`Qwen/Qwen4-35B-A3B` revision `c93e56b8` 的 4 個檔案（2,067 行）逐行讀過，雜湊與 `REMOTE_CODE_SHA256` 一致。
   - **沒有** `eval` / `exec` / pickle / subprocess / 網路存取；只 import `json`、`re`、`copy`、`tiktoken`、`tokenizers`、`transformers`（和 xgrammar，只在建 grammar 時）。
   - 檔案存取只有兩處：`load_tiktoken_bpe(vocab_file)` 之前先 `os.path.isfile`，只讀本機詞表、不會從 URL 下載；`copyfile` 只在 `save_vocabulary`，serving 不會呼叫。

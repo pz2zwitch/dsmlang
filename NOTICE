@@ -53,6 +53,10 @@ the complete diff against upstream's wheel is in the SBOM
   to false, and with no --allowed-media-domains every HTTP(S) media URL is
   refused instead of fetched from any host.
   (sglang/srt/arg_groups/fields/mm.py, sglang/srt/multimodal/media_io.py)
+- Client input_ids checked against the vocabulary and client input_embeds
+  refused; LoRA and multi-item scoring refused at startup.
+  (sglang/srt/managers/tokenizer_manager.py, sglang/srt/dsmlang_policy.py)
+- The Sonatype release gate reads reviewed waivers (overlay/sonatype-waivers.json).
 - The InternVL config and the ModelScope loader removed.
   (sglang/srt/hf_transformers/common.py; deleted: sglang/srt/configs/internvl.py)
 - Model implementations and multimodal processors other than Qwen4 and the

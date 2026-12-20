@@ -339,6 +339,48 @@ edit(MEDIA_IO,
      "        )\n"
      "    if hostname not in _allowed_media_domains:\n")
 
+# ── 6d. Client token input: checked, embeddings refused ──────────────────
+# A client input_id outside [0, vocab_size) trips a CUDA device-side assert that
+# takes the whole server down (CVE-2026-149106; upstream fix #31908 unmerged).
+# Client input_embeds are refused outright: Qwen4 serving does not need them,
+# and malformed rows crash the scheduler (CVE-2026-149693).
+TM = "sglang/srt/managers/tokenizer_manager.py"
+edit(TM,
+     "    async def _tokenize_one_request(\n",
+     "    @staticmethod\n"
+     "    def _dsmlang_check_input_ids(input_ids, vocab_size: int) -> None:\n"
+     "        # dsmlang: client token ids must index the vocabulary (CVE-2026-149106).\n"
+     "        if not isinstance(input_ids, list):\n"
+     '            raise ValueError("input_ids must be a flat list of integers.")\n'
+     "        for token_id in input_ids:\n"
+     "            if type(token_id) is not int:\n"
+     '                raise ValueError("input_ids must be a flat list of integers.")\n'
+     "            if token_id < 0 or token_id >= vocab_size:\n"
+     "                raise ValueError(\n"
+     '                    f"input_ids contains out-of-vocabulary token id {token_id}; "\n'
+     '                    f"valid range is [0, {vocab_size})."\n'
+     "                )\n"
+     "\n"
+     "    async def _tokenize_one_request(\n")
+edit(TM,
+     "        if obj.input_embeds is not None:\n"
+     "            if not get_memory().disable_radix_cache:\n"
+     "                raise ValueError(\n"
+     '                    "input_embeds is provided while disable_radix_cache is False. "\n'
+     '                    "Please add `--disable-radix-cache` when you launch the server "\n'
+     '                    "if you want to use input_embeds as inputs."\n'
+     "                )\n"
+     "            input_embeds = obj.input_embeds\n"
+     "            input_ids = obj.input_ids\n"
+     "        elif obj.input_ids is not None:\n"
+     "            input_ids = obj.input_ids\n",
+     "        if obj.input_embeds is not None:\n"
+     "            # dsmlang: client embeddings are not accepted (CVE-2026-149693).\n"
+     '            raise ValueError("input_embeds is not supported by dsmlang.")\n'
+     "        elif obj.input_ids is not None:\n"
+     "            input_ids = obj.input_ids\n"
+     "            self._dsmlang_check_input_ids(input_ids, self.model_config.vocab_size)\n")
+
 # ── 7. Models and processors: Qwen4 only ─────────────────────────────────
 # The registries import every file in these packages (pkgutil); a file that
 # is not there is simply not registered.

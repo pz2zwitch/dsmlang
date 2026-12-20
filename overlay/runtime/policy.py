@@ -148,6 +148,13 @@ def check_server_args(args) -> None:
         # Several tokenizer workers hand requests over in shared memory with
         # plain pickle (managers/multi_tokenizer_mixin.py).
         raise DsmlangPolicyError("--tokenizer-worker-num > 1 is not supported by dsmlang.")
+    if get("enable_mis"):
+        # Multi-item scoring trusts client delimiter positions (CVE-2026-149140).
+        raise DsmlangPolicyError("--enable-mis (multi-item scoring) is not supported by dsmlang.")
+    if get("enable_lora") or get("lora_paths"):
+        # LoRA adapters are outside the Qwen4 BF16/FP8 scope; a client lora_path
+        # could reach an assertion in the scheduler (CVE-2026-10300).
+        raise DsmlangPolicyError("LoRA (--enable-lora / --lora-paths) is not supported by dsmlang.")
     if get("enable_trace"):
         # The trace exporter needs OpenTelemetry (not installed) and receives
         # spans with recv_pyobj (observability/trace_async.py).

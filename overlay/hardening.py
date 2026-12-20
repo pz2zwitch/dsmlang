@@ -25,7 +25,8 @@ MUST_CONTAIN = {
     "sglang/srt/utils/msgpack_utils.py": ["unpickler = IpcUnpickler("],
     "sglang/srt/utils/dsmlang_ipc_unpickler.py": ["class IpcUnpickler(SafeUnpickler):"],
     "sglang/srt/server_args.py": ["        check_server_args(self)\n"],
-    "sglang/srt/dsmlang_policy.py": ['os.environ["FLASHINFER_NO_DOWNLOAD"] = "1"',
+    "sglang/srt/dsmlang_policy.py": ['if get("enable_mis"):', 'if get("enable_lora") or get("lora_paths"):',
+                                     'os.environ["FLASHINFER_NO_DOWNLOAD"] = "1"',
                                      "def check_remote_code_dir(", '"SGLANG_USE_PICKLE_IPC"',
                                      '"SGLANG_RUST_SERVER"', 'get("tokenizer_worker_num")',
                                      'get("enable_trace")',
@@ -39,6 +40,10 @@ MUST_CONTAIN = {
                                           "    allow_local_files: bool = False,\n",
                                           "    if not _allowed_media_domains:\n        raise ValueError(\n"
                                           '            "Media URLs are refused: dsmlang fetches'],
+    "sglang/srt/managers/tokenizer_manager.py": [
+        '            raise ValueError("input_embeds is not supported by dsmlang.")\n',
+        "            self._dsmlang_check_input_ids(input_ids, self.model_config.vocab_size)\n",
+        "            if token_id < 0 or token_id >= vocab_size:\n"],
     "sglang/srt/arg_groups/fields/mm.py": ['"dsmlang: disabled by default; --allow-local-media-files permits them.",\n'
                                            "            action=argparse.BooleanOptionalAction,\n        ),\n    ] = False\n"],
     "sglang/srt/rust_extensions/loader.py": ["_DSMLANG_REMOVED_EXTENSIONS = frozenset(",

@@ -39,6 +39,8 @@ def main() -> int:
     ap.add_argument("--fail", action="store_true", help="exit non-zero on any finding")
     ap.add_argument("--notes", type=Path)
     ap.add_argument("--json", type=Path, help="append to this audit report (audit.py's format)")
+    ap.add_argument("--waivers", type=Path, default=Path(__file__).resolve().parent / "sonatype-waivers.json",
+                    help="reviewed advisories that do not hold a release (exact purl and id)")
     a = ap.parse_args()
 
     if not sonatype.available():
@@ -59,10 +61,29 @@ def main() -> int:
                              "title": v.get("title", ""), "cvss": v.get("cvssScore"),
                              "reference": v.get("reference"),
                              "ancestor": purl in ancestors})
+    # Waivers: one reviewed advisory on one exact version each. A component
+    # Sonatype did not answer for (NOT-RETURNED) can never be waived.
+    waivers = load_waivers(a.waivers)
+    used = set()
+    for f in findings:
+        if f["id"] == sonatype.NOT_RETURNED["id"]:
+            continue
+        for wid in {f["id"], f["cve"]}:
+            k = (sonatype._key(f["purl"]), str(wid).upper())
+            if k in waivers:
+                f["waived"] = waivers[k]
+                used.add(k)
+                break
+    held = [f for f in findings if "waived" not in f]
+    stale = sorted(set(waivers) - used)
     lines = [f"Sonatype (OSS Index API): {len(purls)} Python components + upstream {', '.join(ancestors)}, "
-             f"{len({f['purl'] for f in findings})} with known advisories"]
+             f"{len({f['purl'] for f in findings})} with known advisories, "
+             f"{len(findings) - len(held)} advisories waived after review, {len(held)} not waived"]
     for f in sorted(findings, key=lambda x: (x["purl"], x["cve"])):
-        lines.append(f"  - {f['purl']}: {f['cve']} (CVSS {f['cvss']}) {f['title'][:90]}")
+        tag = f"waived ({f['waived']['status']})" if "waived" in f else "NOT WAIVED"
+        lines.append(f"  - [{tag}] {f['purl']}: {f['cve']} (CVSS {f['cvss']}) {f['title'][:90]}")
+    for purl, wid in stale:
+        lines.append(f"  - [stale waiver] {purl} {wid}: no longer reported; remove it from {a.waivers.name}")
     lines.append(f"  Not in the OSS Index API (import the SBOM into Lifecycle): {len(not_checked)} "
                  "components upstream compiled or vendored into the wheel")
     print("\n".join(lines))
@@ -80,12 +101,30 @@ def main() -> int:
             "packages": [{"purl": p} for p in purls + ancestors],
             "not_checked": not_checked,
             "advisories": findings,
-            "result": "fail" if findings else "pass",
+            "waivers_file": a.waivers.name,
+            "stale_waivers": [f"{p} {w}" for p, w in stale],
+            "result": "fail" if held else "pass",
         })
         a.json.write_text(json.dumps(data, indent=1) + "\n", encoding="utf-8")
-    if findings and a.fail:
-        sys.exit("[sonatype] known advisories in Sonatype's data — release held")
+    if held and a.fail:
+        sys.exit(f"[sonatype] {len(held)} advisory(ies) in Sonatype's data not waived — release held")
     return 0
+
+
+def load_waivers(path: Path) -> dict:
+    """{(purl key, ID): waiver}. A malformed file stops the check."""
+    if not path.is_file():
+        return {}
+    out = {}
+    for w in json.loads(path.read_text(encoding="utf-8"))["waivers"]:
+        if not (w.get("purl", "").count("@") == 1 and w.get("id") and w.get("reason")
+                and w.get("status") in {"fixed", "not_affected", "accepted"}):
+            sys.exit(f"[sonatype] malformed waiver in {path.name}: {w!r}")
+        k = (sonatype._key(w["purl"]), w["id"].upper())
+        if k in out:
+            sys.exit(f"[sonatype] duplicate waiver in {path.name}: {w['purl']} {w['id']}")
+        out[k] = w
+    return out
 
 
 if __name__ == "__main__":
