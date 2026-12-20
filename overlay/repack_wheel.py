@@ -1,8 +1,9 @@
 """Pack an overlaid tree back into a wheel named dsmlang.
 
-    python overlay/repack_wheel.py <tree> <fetch.json> <out-dir>
+    python overlay/repack_wheel.py <tree> <fetch.json> <out-dir> [<dsmlang-version>]
 
-Renames sglang-X.Y.Z.dist-info to dsmlang-X.Y.Z.dist-info, adds dsmlang's
+Renames sglang-X.Y.Z.dist-info to dsmlang-<dsmlang-version>.dist-info (default
+X.Y.Z; see metadata.upstream_version), adds dsmlang's
 modification notice next to upstream's LICENSE (Apache-2.0 §4(b)), rewrites
 RECORD with fresh hashes, and zips with sorted entries and a fixed timestamp
 so the same input gives the same bytes. The platform tags are upstream's: the
@@ -20,17 +21,25 @@ import sys
 import zipfile
 from pathlib import Path
 
+import metadata
+
 HERE = Path(__file__).resolve().parent
 ROOT = Path(sys.argv[1]).resolve()
 fetch = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
 out_dir = Path(sys.argv[3]).resolve()
 
 DIST_NAME = "dsmlang"
-version = fetch["version"]
+upstream = fetch["version"]
+version = sys.argv[4] if len(sys.argv) > 4 else upstream
+try:
+    if metadata.upstream_version(version) != upstream:
+        sys.exit(f"[repack] FAIL dsmlang {version} is not built from sglang {upstream}")
+except ValueError as e:
+    sys.exit(f"[repack] FAIL {e}")
 # sglang-1.0.0-cp312-cp312-manylinux_2_34_x86_64.whl -> cp312-cp312-manylinux_2_34_x86_64
 tags = fetch["filename"].removesuffix(".whl").split("-", 2)[2]
 
-src_info = ROOT / f"sglang-{version}.dist-info"
+src_info = ROOT / f"sglang-{upstream}.dist-info"
 dst_info = ROOT / f"{DIST_NAME}-{version}.dist-info"
 if src_info.exists():
     if dst_info.exists():
@@ -38,8 +47,11 @@ if src_info.exists():
     src_info.rename(dst_info)
 if not dst_info.exists():
     sys.exit(f"[repack] FAIL {dst_info.name} missing")
-if "Name: dsmlang\n" not in (dst_info / "METADATA").read_text(encoding="utf-8"):
+_meta_headers = (dst_info / "METADATA").read_text(encoding="utf-8").partition("\n\n")[0].splitlines()
+if "Name: dsmlang" not in _meta_headers:
     sys.exit("[repack] FAIL METADATA was not overlaid (Name is not dsmlang)")
+if f"Version: {version}" not in _meta_headers:
+    sys.exit(f"[repack] FAIL METADATA Version is not {version}")
 
 (dst_info / "licenses").mkdir(exist_ok=True)
 shutil.copy(HERE.parent / "NOTICE", dst_info / "licenses" / "NOTICE")

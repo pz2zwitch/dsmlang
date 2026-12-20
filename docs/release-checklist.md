@@ -84,8 +84,8 @@
 - **先上 TestPyPI** 確認 metadata 與 README 的呈現。TestPyPI 沒有 torch 等依賴，只能驗證上傳與頁面，不能驗證安裝。
 - **版本號不能重用：** 檔案一旦上傳，即使刪除，同一個版本號也不能再傳。建議：
   - 驗證期間用 **`1.0.0rc1`** 之類的 pre-release 版本，`pip install dsmlang` 預設不會裝到它。
-  - 正式版才用 `1.0.0`，之後的修正用 `1.0.0.post1`。
-  - 目前 `metadata.py` 規定版本必須等於上游版本，要用 rc / post 的話需要加一個參數。
+  - 正式版用 `1.0.0`；同一個上游版本上的 dsmlang 修正用第四段：`1.0.0.1`、`1.0.0.2`…（tag `v1.0.0.1`）。前三段必須等於上游版本。`1.0.0.0` 會被拒絕，因為 PEP 440 視它等於 `1.0.0`。不用 `.postN`：post-release 依 PEP 440 是不改程式碼的修正。
+  - `overlay/build.sh <dsmlang 版本>` 從版本號取出上游版本（`metadata.upstream_version`），METADATA、dist-info、wheel 檔名、SBOM 用 dsmlang 版本，fetch、patch、OSV 與 SBOM 的上游 ancestor 用上游版本。
 - **只上傳 wheel：** dsmlang 是從上游 wheel 產生的，沒有 sdist 可以提供。PyPI 接受只有 wheel 的專案。
 - 平台標籤 `manylinux_2_34_x86_64`：目標主機的 glibc 必須 ≥ 2.34（Ubuntu 22.04 以上）。
 

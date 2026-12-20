@@ -53,8 +53,9 @@ the build, and so does a missing `SONATYPE_GUIDE_TOKEN`.
 
 ## Releasing
 
-`.github/workflows/release.yml` runs on a tag `vX.Y.Z` (the upstream sglang
-version): release-mode build, the smoke test on a clean Linux runner, then
+`.github/workflows/release.yml` runs on a tag `vX.Y.Z` (built from upstream
+sglang X.Y.Z) or `vX.Y.Z.N`, N ≥ 1 (a dsmlang fix on the same upstream
+release; `X.Y.Z.0` is refused, PEP 440 makes it equal to `X.Y.Z`): release-mode build, the smoke test on a clean Linux runner, then
 TestPyPI, PyPI (Trusted Publishing, behind the `pypi` environment's required
 reviewer) and a GitHub release carrying the wheel, its SBOM and the build
 records. No PyPI token is stored anywhere.

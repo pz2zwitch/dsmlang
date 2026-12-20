@@ -1,6 +1,7 @@
 # Build dsmlang in release mode, smoke-test the wheel, and publish it.
 #
-# Triggered by pushing a tag vX.Y.Z (X.Y.Z = the upstream sglang version).
+# Triggered by pushing a tag vX.Y.Z (built from upstream sglang X.Y.Z) or
+# vX.Y.Z.N (N >= 1: a dsmlang fix on the same upstream release).
 # Publishing uses PyPI Trusted Publishing (OIDC): no PyPI token is stored here.
 # The `testpypi` and `pypi` environments are configured in the repository
 # settings; give `pypi` a required reviewer so every upload waits for approval.

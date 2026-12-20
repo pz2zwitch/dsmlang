@@ -1,6 +1,6 @@
 """Turn an unpacked upstream SGLang wheel into the dsmlang package tree.
 
-    python overlay/dsmlang_overlay.py <tree> <expected-version>
+    python overlay/dsmlang_overlay.py <tree> <expected-version> [<dsmlang-version>]
 
 <tree> is what fetch_upstream.py unpacked (`sglang/` plus
 `sglang-X.Y.Z.dist-info/`) with apply_patches.py's Qwen4 backport applied.
@@ -31,6 +31,7 @@ from removed import (DELETED_DIRS, DELETED_QUANTIZATION, KEPT_MODEL_DIRS, KEPT_M
 HERE = Path(__file__).resolve().parent
 ROOT = Path(sys.argv[1]).resolve()
 EXPECTED_VERSION = sys.argv[2]
+DIST_VERSION = sys.argv[3] if len(sys.argv) > 3 else EXPECTED_VERSION
 SG = ROOT / "sglang"
 
 failures: list[str] = []
@@ -435,7 +436,7 @@ ok(f"{renamed} metadata lookups of \"sglang\" renamed to \"dsmlang\"")
 meta_path = DIST_INFO / "METADATA"
 new_meta, meta_failures, meta_notes = metadata.rewrite(
     meta_path.read_text(encoding="utf-8"), EXPECTED_VERSION,
-    (HERE.parent / "pypi" / "README.md").read_text(encoding="utf-8"))
+    (HERE.parent / "pypi" / "README.md").read_text(encoding="utf-8"), DIST_VERSION)
 if meta_failures and "Version" in meta_failures[0]:
     sys.exit(f"[overlay] FAIL {meta_failures[0]}")
 meta_path.write_text(new_meta, encoding="utf-8")

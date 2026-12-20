@@ -53,7 +53,13 @@ def _():
         raise AssertionError("an 'sglang' distribution is installed too")
     except md.PackageNotFoundError:
         pass
+    import re
     import sglang
+    # X.Y.Z (upstream's) or X.Y.Z.N, N >= 1 (overlay/metadata.py)
+    m = re.fullmatch(r"((0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){2})(\.[1-9][0-9]*)?", v)
+    assert m, f"dsmlang version {v!r}"
+    # sglang.__version__ stays upstream's: the code is that release's.
+    assert sglang.__version__ == m.group(1), f"sglang.__version__ {sglang.__version__!r} is not upstream of {v!r}"
     return f"dsmlang {v}, sglang.__version__ {sglang.__version__}"
 
 

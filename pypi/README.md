@@ -5,7 +5,9 @@ An unofficial, hardened and reduced redistribution of
 vision-language models on NVIDIA Hopper GPUs. Not affiliated with, endorsed
 by, or sponsored by the SGLang project or by Qwen.
 
-`dsmlang X.Y.Z` is upstream's `sglang X.Y.Z` wheel with:
+`dsmlang X.Y.Z` is upstream's `sglang X.Y.Z` wheel with the changes below;
+`dsmlang X.Y.Z.N` is a dsmlang fix on the same upstream release (pin
+`dsmlang~=X.Y.Z.0` to take only those). The changes:
 
 - Qwen4 support backported from SGLang's main branch (`qwen4` / `qwen4_moe`
   checkpoints such as `Qwen/Qwen4-35B-A3B` and `-FP8`, served as Qwen4-Exp;

@@ -15,6 +15,19 @@ SUMMARY = "Unofficial hardened, reduced redistribution of SGLang for Qwen4 visio
 HOMEPAGE_NOTE = "Not affiliated with, endorsed by, or sponsored by the SGLang project."
 
 
+# dsmlang X.Y.Z is built from sglang X.Y.Z; X.Y.Z.N (N >= 1) is a dsmlang fix
+# on the same upstream release. No ".0": under PEP 440 X.Y.Z.0 == X.Y.Z.
+DIST_VERSION_RE = re.compile(r"(?P<upstream>(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*))(\.[1-9][0-9]*)?")
+
+
+def upstream_version(dist_version: str) -> str:
+    """The upstream sglang version a dsmlang version is built from; ValueError if malformed."""
+    m = DIST_VERSION_RE.fullmatch(dist_version)
+    if not m:
+        raise ValueError(f"dsmlang version {dist_version!r} is not X.Y.Z or X.Y.Z.N (N >= 1)")
+    return m.group("upstream")
+
+
 def norm(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
 
@@ -28,8 +41,15 @@ def requires_dist(text: str) -> list[str]:
     return [l.split(": ", 1)[1] for l in headers.splitlines() if l.startswith("Requires-Dist: ")]
 
 
-def rewrite(text: str, expected_version: str, readme: str) -> tuple[str, list[str], list[str]]:
-    """Return (new METADATA, failures, notes)."""
+def rewrite(text: str, expected_version: str, readme: str,
+            dist_version: str | None = None) -> tuple[str, list[str], list[str]]:
+    """Return (new METADATA, failures, notes).
+
+    expected_version is upstream's (checked); dist_version is dsmlang's, which
+    starts with it (defaults to it)."""
+    dist_version = dist_version or expected_version
+    if upstream_version(dist_version) != expected_version:
+        return text, [f"METADATA Version: dsmlang {dist_version!r} is not built from sglang {expected_version!r}"], []
     headers, _, _body = text.partition("\n\n")
     lines = headers.splitlines()
     failures: list[str] = []
@@ -57,6 +77,8 @@ def rewrite(text: str, expected_version: str, readme: str) -> tuple[str, list[st
             failures.append(f"METADATA: upstream now sets {line!r}; review the License rewrite")
         elif line.startswith("Name: "):
             out.append(f"Name: {DIST_NAME}")
+        elif line.startswith("Version: "):
+            out.append(f"Version: {dist_version}")
         elif line.startswith("Summary: "):
             out.append(f"Summary: {SUMMARY}")
         elif line.startswith(("Description-Content-Type: ", "Project-URL: ", "Home-page: ")):
@@ -91,6 +113,8 @@ def rewrite(text: str, expected_version: str, readme: str) -> tuple[str, list[st
     leftover = sorted(set(kept) & set(REMOVED_DISTRIBUTIONS))
     if leftover:
         failures.append(f"METADATA: removed distributions still required: {leftover}")
+    if [l for l in out if l.startswith("Version: ")] != [f"Version: {dist_version}"]:
+        failures.append(f"METADATA: Version is not {dist_version!r}")
     if not any(l.startswith("Metadata-Version: 2.4") for l in out):
         failures.append("METADATA: License-Expression needs Metadata-Version 2.4")
     if any("extra ==" in l for l in out) or any(l.startswith("Provides-Extra") for l in out):

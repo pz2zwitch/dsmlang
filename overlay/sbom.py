@@ -1,6 +1,6 @@
 """Software bill of materials for a dsmlang build.
 
-    python overlay/sbom.py generate <tree> <fetch.json> <requirements.txt>
+    python overlay/sbom.py generate <tree> <fetch.json> <requirements.txt> [--dist-version X.Y.Z[.N]]
     python overlay/sbom.py release-copy <wheel> <tree-sbom> --out <file>
 
 Security review systems (Sonatype,
@@ -37,6 +37,8 @@ import urllib.request
 import uuid
 import zipfile
 from pathlib import Path
+
+import metadata
 
 HERE = Path(__file__).resolve().parent
 UPSTREAM = "https://github.com/sgl-project/sglang"
@@ -190,6 +192,9 @@ def generate(a) -> int:
     tree = a.tree.resolve()
     fetched = json.loads(a.fetch.read_text(encoding="utf-8"))
     version, tag = fetched["version"], f"v{fetched['version']}"
+    dist_version = a.dist_version or version
+    if metadata.upstream_version(dist_version) != version:
+        die(f"dsmlang {dist_version} is not built from sglang {version}")
     upstream_wheel = a.fetch.resolve().parent / "wheel" / fetched["filename"]
     infos = [p for p in tree.glob("*.dist-info") if p.is_dir()]
     if len(infos) != 1:
@@ -204,7 +209,7 @@ def generate(a) -> int:
     if not changed:
         die("the tree is identical to the unmodified wheel: was the overlay applied?")
 
-    this = f"pkg:pypi/dsmlang@{version}"
+    this = f"pkg:pypi/dsmlang@{dist_version}"
     upstream_purl = f"pkg:pypi/sglang@{version}"
     notes = ("Upstream's wheel with the Qwen4 support backported from upstream's main branch "
              "(pedigree.patches entries of type 'backport', one per patch) and Python-only "
@@ -222,7 +227,7 @@ def generate(a) -> int:
             "timestamp": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
             "tools": {"components": [{"type": "application", "name": "dsmlang overlay/sbom.py"}]},
             "component": {
-                "type": "application", "bom-ref": this, "name": "dsmlang", "version": version,
+                "type": "application", "bom-ref": this, "name": "dsmlang", "version": dist_version,
                 "purl": this,
                 "description": "Unofficial hardened, reduced redistribution of SGLang (sgl-project/sglang) "
                                "for Qwen4 vision-language serving",
@@ -291,6 +296,7 @@ def main() -> int:
     g.add_argument("tree", type=Path)
     g.add_argument("fetch", type=Path)
     g.add_argument("requirements", type=Path)
+    g.add_argument("--dist-version", help="dsmlang's version, X.Y.Z (default: upstream's) or X.Y.Z.N")
     r = sub.add_parser("release-copy")
     r.add_argument("wheel", type=Path)
     r.add_argument("sbom", type=Path)
