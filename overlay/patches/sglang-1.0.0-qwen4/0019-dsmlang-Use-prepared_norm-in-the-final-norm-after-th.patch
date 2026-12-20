@@ -1,0 +1,32 @@
+From 9e242ca4e135ad015da300e4d57238e51842127c Mon Sep 17 00:00:00 2001
+From: bp <bp@local>
+Date: Sun, 20 Dec 2026 10:29:57 +0800
+Subject: [PATCH] dsmlang: Use prepared_norm in the final norm after the #54948
+ backport
+
+#54948 (patch 0011) renames the per-layer normalized_input to
+prepared_norm. On main the final norm after the layer loop already reads
+prepared_norm; on v1.0.0 that line sits outside the cherry-picked hunk and
+kept the old name, so every forward on the last PP rank raised
+NameError: name 'normalized_input' is not defined (found by the GPU
+validation on an H200, Qwen4-35B-A3B-FP8).
+---
+ python/sglang/srt/models/qwen4_exp.py | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/python/sglang/srt/models/qwen4_exp.py b/python/sglang/srt/models/qwen4_exp.py
+index 6ca7efd814..a10deedeaa 100644
+--- a/python/sglang/srt/models/qwen4_exp.py
++++ b/python/sglang/srt/models/qwen4_exp.py
+@@ -2436,7 +2436,7 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
+         hidden_states = residual_batch.final_norm(
+             hidden_states,
+             forward_batch,
+-            _MixStreams(self.hyper_connection_mixer, normalized_input),
++            _MixStreams(self.hyper_connection_mixer, prepared_norm),
+         )
+         if shards_rows:
+             hidden_states = cp_gather_after_forward(hidden_states, forward_batch)
+-- 
+2.50.1 (Apple Git-155)
+

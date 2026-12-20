@@ -59,6 +59,34 @@ TestPyPI, PyPI (Trusted Publishing, behind the `pypi` environment's required
 reviewer) and a GitHub release carrying the wheel, its SBOM and the build
 records. No PyPI token is stored anywhere.
 
+## GPU validation
+
+The CI smoke test has no GPU. Before a tag, run
+`overlay/tests/gpu/run_gpu_validation.sh` on a Hopper machine (H100 / H200,
+CUDA 13 driver, glibc ≥ 2.34, ≥ 128 GB RAM; disk ≥ 100 GB for the FP8 runs,
+≥ 220 GB with BF16). It needs no credential.
+
+```bash
+# on your machine: copy the build output and the scripts
+scp -P <port> build/1.0.0/dist/dsmlang-*.whl build/1.0.0/dist/dsmlang-*.whl.sha256 \
+    build/1.0.0/requirements-hashes.txt overlay/tests/gpu/* root@<host>:/root/bundle/
+# on the GPU machine
+bash /root/bundle/run_gpu_validation.sh /root/bundle
+# back on your machine
+scp -P <port> 'root@<host>:/root/dsmlang-gpu/results-*.tar.gz' .
+```
+
+It installs the wheel with the hash-pinned dependencies, downloads
+`Qwen/Qwen4-35B-A3B-FP8` (and, with one GPU of ≥ 120 GB or two GPUs,
+`Qwen/Qwen4-35B-A3B`) at the reviewed revisions, and for each of `fp8`,
+`fp8-mtp`, `bf16`, `bf16-mtp` starts `sglang serve` and runs
+`gpu_checks.py`: text, reasoning effort (low / none / invalid), streaming,
+images (colour, digits, two images, 2560 px, multi-turn, with thinking), tool
+calls (with the tool result, with thinking, streamed, not needed), a repeated
+long prompt (prefix cache), 24 concurrent text + image requests and a long
+decode. It then scans the server log for IPC allowlist refusals and
+flashinfer downloads. `report.md` in the results tarball has the summary.
+
 ## Principles
 
 **Upstream's binaries, our Python.** The one compiled extension kept from

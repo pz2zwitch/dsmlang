@@ -16,3 +16,4 @@
 0016-Fix-openai-Align-native-Qwen4-tool-result-media-with.patch
 0017-dsmlang-Fix-up-the-55683-55562-backport-on-v1.0.0.patch
 0018-Fix-deps-Replace-orjson-with-meteorjson-to-avoid-its.patch
+0019-dsmlang-Use-prepared_norm-in-the-final-norm-after-th.patch

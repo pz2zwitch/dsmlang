@@ -38,6 +38,7 @@ for p in $(cat series); do git apply -p2 --include='sglang/*' "$p"; done
 | 0016 | `eb6e9b06eb` | #55562 | tool 結果中的圖片依 prompt 順序對齊 | **手工移植**：只帶入 `normalize_chat_messages`；`bind_model_dtype`（屬於 #55538，效能）與 Mistral 相關部分不帶入 |
 | 0017 | — | — | dsmlang 自己的修正：補完 0015 / 0016 的移植並補回 Qwen4 測試 | 見下節 |
 | 0018 | `40bb7c23fd` | #57401 | orjson 換成 meteorjson（Trail of Bits 的 fork，API 相同）：orjson ≤ 3.13.0 有未修補的 heap overflow 與 key cache 缺陷 | **手動解衝突**（2026-12-16 加入）：`pyproject.toml` 保留 1.0.0 的 mistral_common 下限；`ollama/serving.py`、`serving_responses.py` 及其測試保留 1.0.0 版本，只做同樣的 orjson → meteorjson 替換，並改用 `sglang.srt.utils.json_response.ORJSONResponse`；1.0.0 沒有的兩個檔案略過。只匯出 `python/` 與 `test/`。不是 Qwen4 的修正，但放在同一個 series 以保持「patch → overlay」的單一流程 |
+| 0019 | — | — | dsmlang 自己的修正：0011（#54948）把 `normalized_input` 改名為 `prepared_norm`，但 1.0.0 上迴圈後的 final norm 那一行不在 cherry-pick 的 hunk 內，沒有跟著改名，每次 forward 都會 `NameError` | 2026-12-20 由 H200 GPU 驗證發現；上游 main 在 `b9903537f8` 時這一行已是 `prepared_norm`。pyflakes 掃過所有被 patch 改到的 64 個檔案，沒有其他未定義名稱 |
 
 ## #55683 / #55562 的手工移植（0015–0017）
 

@@ -16,3 +16,4 @@ e1988faf4a4fc1b93688f9baab422471dec15420c416ef0f0806f471433ee0c0  0015-Feat-open
 b7ec69fda0f2c59f8e29f9133c28cac31a0bfd3712db57cfa847997cacb860b3  0016-Fix-openai-Align-native-Qwen4-tool-result-media-with.patch
 7dedf0a06e8d52da12eee083b4e601430c5572413bba4ab519fc6a9736aed779  0017-dsmlang-Fix-up-the-55683-55562-backport-on-v1.0.0.patch
 ef8b3217227acb4b33d8c6bc1a4bea5e06e2777c5dd29bde15b5e342914f01c1  0018-Fix-deps-Replace-orjson-with-meteorjson-to-avoid-its.patch
+1938672a463bbd860b62f632f8168b36b9dde57155411e5f5d05e4e206e15e84  0019-dsmlang-Use-prepared_norm-in-the-final-norm-after-th.patch

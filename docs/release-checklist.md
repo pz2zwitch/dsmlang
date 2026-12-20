@@ -1,20 +1,20 @@
 # dsmlang 發佈到 PyPI 前的檢查清單
 
-最後更新：2026-12-16。對象：`dsmlang 1.0.0`（sglang 1.0.0 + Qwen4 回補 + overlay）。
+最後更新：2026-12-20。對象：`dsmlang 1.0.0`（sglang 1.0.0 + Qwen4 回補 + overlay）。
 
 ## 0. 現況
 
 | 項目 | 狀態 |
 |---|---|
 | 打包流程（`overlay/build.sh`） | ✅ 從 PyPI 上的 sglang 1.0.0 wheel 一路跑到 repack，每一步失敗就停 |
-| wheel | `dsmlang-1.0.0-cp312-cp312-manylinux_2_34_x86_64.whl`，**15.7 MB**（遠低於 PyPI 單檔 100 MB 的上限），sha256 `8812b548…0ca4`，`twine check` 通過 |
-| 內容 | Qwen4 回補 17 個 patch + orjson→meteorjson（#57401）共 18 個 patch、pickle IPC 移除、啟動政策、4 個 Rust .so 刪除、模型只留 Qwen 系列 13 個 architecture、**權重只支援 BF16 / FP8**（量化 registry 只剩 `fp8`）、依賴 135 個（含傳遞依賴） |
+| wheel | `dsmlang-1.0.0-cp312-cp312-manylinux_2_34_x86_64.whl`，**15.7 MB**（遠低於 PyPI 單檔 100 MB 的上限），sha256 `97857114…8e8c`，`twine check` 通過 |
+| 內容 | Qwen4 回補 17 個 patch + orjson→meteorjson（#57401）+ GPU 驗證找到的修正（0019）共 19 個 patch、pickle IPC 移除、啟動政策、4 個 Rust .so 刪除、模型只留 Qwen 系列 13 個 architecture、**權重只支援 BF16 / FP8**（量化 registry 只剩 `fp8`）、依賴 135 個（含傳遞依賴） |
 | 靜態檢查 | ✅ 0 項（啟動路徑 1,346 個模組） |
 | Linux x86_64 容器 smoke test（無 GPU） | ✅ **33/33**：用 hash 鎖定的依賴安裝、`uv pip check` 通過、所有啟動模組可以 import、模型與 processor registry 載入、Qwen4 config / parser、IPC 拒絕非允許清單的型別、`sglang serve` 的 CLI 確實會執行政策檢查（3 種情境實測拒絕啟動） |
 | OSV | ✅ **0 筆**：Python 依賴 135 個、Rust crate 6 個（orjson 已由 meteorjson 取代，見 §1.1） |
 | SBOM | ✅ CycloneDX 1.5，wheel 內一份、release 用一份，都通過 schema 驗證 |
 | Sonatype | ❌ 還沒跑（需要 `SONATYPE_GUIDE_TOKEN`） |
-| GPU | ❌ **完全沒有跑過** |
+| GPU（H200，FP8） | ✅ **FP8 與 FP8+MTP 各 20/20**（2026-12-20，Vast.ai 1×H200）：找到並修正 patch 0011 回補遺漏的 `NameError`（patch 0019）；BF16 依決定不驗。見 §1.2 |
 
 產出在 `build/1.0.0/`。
 
@@ -28,7 +28,23 @@
 - **授權：** meteorjson 是 `MPL-2.0 AND (Apache-2.0 OR MIT)`，與原本的 orjson 相同；依賴中的 certifi、tqdm 也是 MPL-2.0，授權狀況沒有改變。
 - **驗證：** 上游 `test_json_response.py` 14 項通過；smoke test 確認 orjson 未安裝、numpy 與非字串 key 能正確序列化。**GPU 上的 HTTP 回應尚未驗證**，併入 §1.2。
 
-### 1.2 GPU 驗證（H200，另外 H100）
+### 1.2 GPU 驗證
+
+**2026-12-20 結果（1×H200 143 GB，driver 595.112 / CUDA 13.2，`overlay/tests/gpu/run_gpu_validation.sh --runs fp8,fp8-mtp`）：**
+
+- **第一次執行就失敗：** warmup 的第一次 forward 丟出 `NameError: name 'normalized_input' is not defined`（`qwen4_exp.py` 的 final norm）。原因是 0011（#54948）把變數改名為 `prepared_norm`，1.0.0 上這一行不在 cherry-pick 的 hunk 內。已以 **patch 0019** 修正（與上游 `b9903537f8` 相同），並用 pyflakes 掃過所有被 patch 改到的 64 個檔案，沒有其他未定義名稱。CPU smoke test 抓不到這類錯誤，建議之後把 pyflakes 的未定義名稱檢查加進 build。
+- **修正後：** `fp8` 與 `fp8-mtp` 各 **20/20 通過**：純文字、reasoning effort（low / none / 無效值回 400）、串流、圖片（顏色、讀數字、兩張圖順序、2560 px、多輪、搭配思考）、tool call（含 tool 結果、搭配思考、串流、不需要時不呼叫）、19.8k token prompt 重送、24 個文字+圖片請求並行、長篇輸出，最後 server 仍健康。
+- **log 掃描：** 沒有 IPC 允許清單拒絕、沒有 flashinfer 下載或缺 cubin、沒有 policy 拒絕、沒有 traceback。
+- **載入：** `quant=fp8`，GPU 上權重 36.7 GB（PLE embedding 放在 host，`ple_offload_embedding=True`）；KV cache 2.12M tokens。
+- **MTP：** 平均 accept length 約 2.17；單一請求長篇輸出 194 → 280 tok/s（+44%）。
+- **尚未確認 / 觀察到的警告：**
+  - `Qwen4VLProcessor` 沒有 `_get_num_multimodal_tokens`，改用 decode + retokenize（log 註明可能有 token drift）。圖片測試全部正確，但精確的 token 數未比對。
+  - Triton MoE 沒有 H200 fp8 的調校設定檔，使用預設值（只影響效能）。
+  - TileLang 編譯 logits kernel 時出現 `Data race detected` 警告（上游 kernel；功能測試正確）。
+  - prefix cache：重送結果一致，但 server 未開 `--enable-cache-report`，沒有直接確認 cache 命中。
+  - BF16、H100、TP2、Pillow 12 精度比對都沒有做。
+
+原本的驗證項目：
 
 - Qwen4-35B-A3B **BF16 與 FP8** 都要測：
   - 圖片 + 文字、多輪對話、思考（`reasoning_effort`）、tool call（串流與非串流）、MTP（NEXTN）。

@@ -11,6 +11,7 @@ stops the build. Needs git (only `git apply`; no repository).
 from __future__ import annotations
 
 import hashlib
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -33,14 +34,18 @@ for name in series:
 
 # -p2 strips "a/python/"; --include then matches what is left ("sglang/...").
 args = ["git", "apply", "-p2", "--include=sglang/*", "--whitespace=nowarn"]
+# Inside a git work tree (this repository, when the tree is under build/),
+# git apply resolves paths against that repository and skips the tree's files.
+# Stop repository discovery at the tree's parent so it patches the tree alone.
+ENV = {**os.environ, "GIT_CEILING_DIRECTORIES": str(ROOT.parent)}
 for name in series:
     patch = str(pdir / name)
     for extra in (["--check"], []):
-        r = subprocess.run(args + extra + [patch], cwd=ROOT, capture_output=True, text=True)
+        r = subprocess.run(args + extra + [patch], cwd=ROOT, env=ENV, capture_output=True, text=True)
         if r.returncode:
             sys.exit(f"[patches] FAIL {name}{' (check)' if extra else ''}:\n{r.stderr}")
     # git apply silently skips everything if --include matched nothing.
-    r = subprocess.run(args + ["--numstat", patch], cwd=ROOT, capture_output=True, text=True)
+    r = subprocess.run(args + ["--numstat", patch], cwd=ROOT, env=ENV, capture_output=True, text=True)
     if not r.stdout.strip():
         sys.exit(f"[patches] FAIL {name}: no file under sglang/ was applied")
     print(f"[patches] ok   {name}")
