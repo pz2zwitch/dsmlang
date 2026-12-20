@@ -28,7 +28,11 @@ by, or sponsored by the SGLang project or by Qwen.
   extras, and Pillow 13 instead of upstream's Pillow 12 cap;
 - JSON through `meteorjson` (Trail of Bits' fork of orjson) instead of orjson,
   as upstream SGLang does since #57401;
-- flashinfer kernels compiled locally, never downloaded at run time.
+- flashinfer kernels compiled locally, never downloaded at run time;
+- client media inline only by default: image and video URLs (`http(s)://`)
+  are fetched only from hosts named with `--allowed-media-domains`, and local
+  paths / `file://` only with `--allow-local-media-files`; send media as
+  `data:` URLs or base64.
 
 It provides the same `sglang` command and Python package. Uninstall `sglang`
 first; the two cannot be installed side by side.

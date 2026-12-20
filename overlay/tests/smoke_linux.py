@@ -300,6 +300,47 @@ def _():
     assert os.environ["FLASHINFER_NO_DOWNLOAD"] == "1"
 
 
+@check("client media: inline only by default")
+def _():
+    import tempfile
+    from PIL import Image
+    from sglang.srt.arg_groups.fields.mm import Mm
+    from sglang.srt.multimodal import media_io as mio
+    assert Mm().allow_local_media_files is False and list(Mm().allowed_media_domains) == []
+    assert mio.media_url_security_config()[0] == [] and mio.media_url_security_config()[3] is False
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "x.png")
+        Image.new("RGB", (4, 4), "red").save(path)
+        for ref in (path, "file://" + path):
+            try:
+                mio.get_image_bytes(ref)
+                raise AssertionError(f"local media {ref!r} was read")
+            except ValueError as e:
+                assert "not allowed" in str(e), e
+        try:
+            mio.get_image_bytes("http://169.254.169.254/latest/meta-data/x.png")
+            raise AssertionError("a media URL was fetched with no allowlist")
+        except ValueError as e:
+            assert "Media URLs are refused" in str(e), e
+        import base64, io
+        buf = io.BytesIO(); Image.new("RGB", (4, 4), "red").save(buf, format="PNG")
+        assert mio.get_image_bytes("data:image/png;base64," + base64.b64encode(buf.getvalue()).decode())
+        # Operator opt-in turns each source back on, and the allowlist still binds.
+        mio.configure_media_url_security(["example.com"], allow_local_files=True)
+        try:
+            assert mio.get_image_bytes(path)
+            mio._assert_media_url_allowed("https://example.com/a.png")
+            try:
+                mio._assert_media_url_allowed("http://169.254.169.254/a.png")
+                raise AssertionError("allowlist did not bind")
+            except ValueError as e:
+                assert "not allowed" in str(e), e
+        finally:
+            mio.configure_media_url_security()
+    assert mio.media_url_security_config()[3] is False
+    return "local paths and http(s) URLs refused; data: URLs accepted; opt-in flags work"
+
+
 @check("CLI: sglang serve --help")
 def _():
     r = subprocess.run([shutil.which("sglang") or "sglang", "serve", "--help"],

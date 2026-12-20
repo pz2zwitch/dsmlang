@@ -293,6 +293,52 @@ else:
 for rel in DELETED_QUANTIZATION:
     remove_path(f"sglang/srt/layers/quantization/{rel}")
 
+# ── 6c. Client media sources: inline only, unless the operator opts in ────
+# Upstream lets any API client name a local path / file:// URL (the server
+# reads it) and any http(s) URL from any host, private addresses included (the
+# server fetches it: SSRF). dsmlang refuses both by default. Media sent inline
+# (data: URL or base64) is unaffected; --allow-local-media-files and
+# --allowed-media-domains HOST... turn the two sources back on.
+MM_FIELDS = "sglang/srt/arg_groups/fields/mm.py"
+edit(MM_FIELDS,
+     '        "exact hostnames. Redirect destinations are checked against the same "\n'
+     '        "allowlist. When unset, remote media from any domain is allowed.",\n',
+     '        "exact hostnames. Redirect destinations are checked against the same "\n'
+     '        "allowlist. dsmlang: when unset, HTTP(S) media URLs are refused; send "\n'
+     '        "media inline (data: URL or base64).",\n')
+edit(MM_FIELDS,
+     '            help="Allow client media to name local files (paths or file:// URLs). "\n'
+     '            "Enabled by default; use --no-allow-local-media-files to reject them.",\n'
+     '            action=argparse.BooleanOptionalAction,\n'
+     '        ),\n'
+     '    ] = True\n',
+     '            help="Allow client media to name local files (paths or file:// URLs). "\n'
+     '            "dsmlang: disabled by default; --allow-local-media-files permits them.",\n'
+     '            action=argparse.BooleanOptionalAction,\n'
+     '        ),\n'
+     '    ] = False\n')
+MEDIA_IO = "sglang/srt/multimodal/media_io.py"
+edit(MEDIA_IO,
+     "_allow_local_media_files = True\n",
+     "# dsmlang: client media may not name local files unless the operator allows it.\n"
+     "_allow_local_media_files = False\n")
+edit(MEDIA_IO,
+     "    allow_local_files: bool = True,\n",
+     "    allow_local_files: bool = False,\n")
+edit(MEDIA_IO,
+     "    hostname = _normalize_media_domain(parsed.hostname)\n"
+     "    if _allowed_media_domains and hostname not in _allowed_media_domains:\n",
+     "    hostname = _normalize_media_domain(parsed.hostname)\n"
+     "    # dsmlang: no allowlist means no remote media (upstream fetched any host,\n"
+     "    # private and link-local addresses included).\n"
+     "    if not _allowed_media_domains:\n"
+     "        raise ValueError(\n"
+     '            "Media URLs are refused: dsmlang fetches HTTP(S) media only from "\n'
+     '            "hosts given with --allowed-media-domains; send the media inline "\n'
+     '            "(data: URL or base64) instead."\n'
+     "        )\n"
+     "    if hostname not in _allowed_media_domains:\n")
+
 # ── 7. Models and processors: Qwen4 only ─────────────────────────────────
 # The registries import every file in these packages (pkgutil); a file that
 # is not there is simply not registered.

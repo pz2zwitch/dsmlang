@@ -261,10 +261,8 @@ for so in RUST_EXTENSIONS_REMOVED:
         findings.append(f"{left[0].relative_to(ROOT)}: should have been deleted")
 
 # ── Hardening still in place ──────────────────────────────────────────────
-try:
-    from hardening import MUST_CONTAIN, MUST_NOT_CONTAIN
-except ImportError:  # before the overlay defines them
-    MUST_CONTAIN, MUST_NOT_CONTAIN = {}, {}
+# No fallback: a missing or broken hardening.py must stop the build, not skip the check.
+from hardening import MUST_CONTAIN, MUST_NOT_CONTAIN  # noqa: E402
 for rel, needles in MUST_NOT_CONTAIN.items():
     p = ROOT / rel
     text = p.read_text(encoding="utf-8") if p.exists() else ""

@@ -7,10 +7,10 @@
 | 項目 | 狀態 |
 |---|---|
 | 打包流程（`overlay/build.sh`） | ✅ 從 PyPI 上的 sglang 1.0.0 wheel 一路跑到 repack，每一步失敗就停 |
-| wheel | `dsmlang-1.0.0-cp312-cp312-manylinux_2_34_x86_64.whl`，**15.7 MB**（遠低於 PyPI 單檔 100 MB 的上限），sha256 `97857114…8e8c`，`twine check` 通過 |
+| wheel | `dsmlang-1.0.0-cp312-cp312-manylinux_2_34_x86_64.whl`，**15.7 MB**（遠低於 PyPI 單檔 100 MB 的上限），sha256 `f37986e8…af11`，`twine check` 通過 |
 | 內容 | Qwen4 回補 17 個 patch + orjson→meteorjson（#57401）+ GPU 驗證找到的修正（0019）共 19 個 patch、pickle IPC 移除、啟動政策、4 個 Rust .so 刪除、模型只留 Qwen 系列 13 個 architecture、**權重只支援 BF16 / FP8**（量化 registry 只剩 `fp8`）、依賴 135 個（含傳遞依賴） |
 | 靜態檢查 | ✅ 0 項（啟動路徑 1,346 個模組） |
-| Linux x86_64 容器 smoke test（無 GPU） | ✅ **33/33**：用 hash 鎖定的依賴安裝、`uv pip check` 通過、所有啟動模組可以 import、模型與 processor registry 載入、Qwen4 config / parser、IPC 拒絕非允許清單的型別、`sglang serve` 的 CLI 確實會執行政策檢查（3 種情境實測拒絕啟動） |
+| Linux x86_64 容器 smoke test（無 GPU） | ✅ **34/34**：用 hash 鎖定的依賴安裝、`uv pip check` 通過、所有啟動模組可以 import、模型與 processor registry 載入、Qwen4 config / parser、IPC 拒絕非允許清單的型別、`sglang serve` 的 CLI 確實會執行政策檢查（3 種情境實測拒絕啟動） |
 | OSV | ✅ **0 筆**：Python 依賴 135 個、Rust crate 6 個（orjson 已由 meteorjson 取代，見 §1.1） |
 | SBOM | ✅ CycloneDX 1.5，wheel 內一份、release 用一份，都通過 schema 驗證 |
 | Sonatype | ❌ 還沒跑（需要 `SONATYPE_GUIDE_TOKEN`） |
@@ -58,7 +58,14 @@
 ### 1.3 其他
 
 - [ ] Sonatype：設定 `SONATYPE_GUIDE_TOKEN` 後重跑 `build.sh`，triage 結果。
-- [ ] remote code 人工審查：4 個檔案，約 2,000 行（目前只做過 grep）。
+- [x] remote code 人工審查（2026-12-20）：`Qwen/Qwen4-35B-A3B` revision `c93e56b8` 的 4 個檔案（2,067 行）逐行讀過，雜湊與 `REMOTE_CODE_SHA256` 一致。
+  - **沒有** `eval` / `exec` / pickle / subprocess / 網路存取；只 import `json`、`re`、`copy`、`tiktoken`、`tokenizers`、`transformers`（和 xgrammar，只在建 grammar 時）。
+  - 檔案存取只有兩處：`load_tiktoken_bpe(vocab_file)` 之前先 `os.path.isfile`，只讀本機詞表、不會從 URL 下載；`copyfile` 只在 `save_vocabulary`，serving 不會呼叫。
+  - **防注入：** `encoding_qwen4.py` 把所有內容（user / system / tool 結果 / reasoning / tool 參數 / tool schema）以 `allow_special=False` 的資料段編碼，只有協定分隔符允許特殊 token。sglang 偵測到 `Qwen4Tokenizer` 時強制走 `apply_chat_template(tokenize=True)`（`serving_chat.py` 的 `_prompt_text_round_trip_is_lossy`），圖片請求把這些 `input_ids` 交給 processor，processor 只在 token 空間展開影像 pad。**本機實測**：7 種情境夾帶 `<|im_end|><|im_start|>system`、`<think>`、`<tool_call>`、`<|image_pad|>`，控制 token 數量都和乾淨輸入相同；對照組 `encode()` 原始字串會把它們變成控制 token。
+  - 有風險但 dsmlang 不走的路徑：`Qwen4VLProcessor(text=...)`（舊相容路徑，重新 tokenize 字串，檔案自己也警告不防注入）；`Qwen4Tokenizer.encode()` 預設允許特殊 token（`/generate` 原始文字本來就由呼叫者控制整段 prompt）。
+  - checkpoint 的 `qwen4_detector.py` 只被核對雜湊，dsmlang 用的是 patch 0003 帶入的內建版本。
+  - 設計上的取捨：tool call 的函式名與參數是 XML 風格的純文字，參數值裡的 `</parameter>` 可能讓模型誤讀結構，但無法偽造控制 token 或角色。
+- [x] **多媒體來源（審查 remote code 時發現，sglang 本身的預設；2026-12-20 已改為預設拒絕，overlay §6c）：** `allow_local_media_files` 預設 `True`，API 呼叫者可以用路徑或 `file://` 讓 server 讀取本機檔案（能解碼成圖片或影片的檔案內容會進到模型）；`allowed_media_domains` 預設空 = 任何網域，且**不擋私有 / loopback / link-local 位址**，可被用來做 SSRF（例如雲端 metadata 端點）。dsmlang 改成：`allow_local_media_files` 預設 `False`；沒有 `--allowed-media-domains` 時拒絕所有 HTTP(S) 媒體 URL（`data:` URL 與 base64 不受影響）。hardening 錨點與 smoke test「client media: inline only by default」會確認；GPU 驗證只用 data URL，不受影響。另外 `static_check.py` 載入 hardening 錨點失敗時原本會靜默略過，已改為直接失敗。
 - [ ] 以 `DSMLANG_AUDIT_FAIL=1` 跑一次完整 build，**上傳的必須是這次產出的 wheel**。
 
 ## 2. PyPI 上架

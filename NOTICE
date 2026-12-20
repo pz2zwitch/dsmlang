@@ -49,6 +49,10 @@ the complete diff against upstream's wheel is in the SBOM
   quark_int4fp8_moe.py)
 - JSON through meteorjson instead of orjson (backport of upstream #57401).
   (patch 0018; METADATA)
+- Client media sources refused by default: allow_local_media_files defaults
+  to false, and with no --allowed-media-domains every HTTP(S) media URL is
+  refused instead of fetched from any host.
+  (sglang/srt/arg_groups/fields/mm.py, sglang/srt/multimodal/media_io.py)
 - The InternVL config and the ModelScope loader removed.
   (sglang/srt/hf_transformers/common.py; deleted: sglang/srt/configs/internvl.py)
 - Model implementations and multimodal processors other than Qwen4 and the

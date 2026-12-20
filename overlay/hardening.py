@@ -35,6 +35,12 @@ MUST_CONTAIN = {
     "sglang/srt/layers/quantization/__init__.py": [
         'BASE_QUANTIZATION_METHODS: Dict[str, Type[QuantizationConfig]] = {\n    "fp8": Fp8Config,\n}'],
     "sglang/srt/arg_groups/choices.py": ['QUANTIZATION_CHOICES = [\n    "fp8",'],
+    "sglang/srt/multimodal/media_io.py": ["_allow_local_media_files = False\n",
+                                          "    allow_local_files: bool = False,\n",
+                                          "    if not _allowed_media_domains:\n        raise ValueError(\n"
+                                          '            "Media URLs are refused: dsmlang fetches'],
+    "sglang/srt/arg_groups/fields/mm.py": ['"dsmlang: disabled by default; --allow-local-media-files permits them.",\n'
+                                           "            action=argparse.BooleanOptionalAction,\n        ),\n    ] = False\n"],
     "sglang/srt/rust_extensions/loader.py": ["_DSMLANG_REMOVED_EXTENSIONS = frozenset(",
                                              "is not bundled with dsmlang"],
 }
