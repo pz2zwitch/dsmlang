@@ -93,8 +93,14 @@ jobs:
         with:
           name: dist
           path: dist
-      - name: Keep only the wheel
-        run: rm -f dist/*.cdx.json
+      - name: Keep only the wheel, checked against its sha256
+        run: |
+          set -euo pipefail
+          cd dist
+          ls dsmlang-*.whl | wc -l | grep -qx 1
+          sha256sum -c dsmlang-*.whl.sha256
+          find . -type f ! -name 'dsmlang-*.whl' -delete
+          ls -l
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086  # v1.14.3
         with:
           repository-url: https://test.pypi.org/legacy/
@@ -112,8 +118,14 @@ jobs:
         with:
           name: dist
           path: dist
-      - name: Keep only the wheel
-        run: rm -f dist/*.cdx.json
+      - name: Keep only the wheel, checked against its sha256
+        run: |
+          set -euo pipefail
+          cd dist
+          ls dsmlang-*.whl | wc -l | grep -qx 1
+          sha256sum -c dsmlang-*.whl.sha256
+          find . -type f ! -name 'dsmlang-*.whl' -delete
+          ls -l
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086  # v1.14.3
 
   github-release:
